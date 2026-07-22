@@ -166,27 +166,97 @@ fun interface ManualExtractor {
 data class ExtractedPackage(
     val assetName: String,
     val category: String?,
+    val description: String?,
+    val inventoryNo: String?,
     val mapTitle: String,
     val itemsJson: String,
 )
 
 object HeuristicManualExtractor : ManualExtractor {
     override fun extract(manualText: String, siteId: String, documentId: String): ExtractedPackage {
-        val name =
-            Regex("""компрессор[^\n]*""", RegexOption.IGNORE_CASE).find(manualText)?.value?.trim()
-                ?: "Оборудование из руководства"
-        val items =
-            buildJsonArray {
-                add(item("Визуальный осмотр утечек хладагента и масла", "inspection", 1, "days", "high", "ежедневно"))
-                add(item("Проверка перепада давления на фильтре-осушителе", "inspection", 30, "days", "medium", "30 дней"))
-                add(item("Замена фильтра-осушителя", "service", 365, "days", "medium", "раз в год"))
+        val text = manualText.replace("\r\n", "\n")
+        val inventoryNo =
+            Regex("""(?:инв(?:ентарный)?\.?\s*№|inventory\s*no\.?)\s*[:\s]*([A-Za-zА-Яа-я0-9\-_/]+)""", RegexOption.IGNORE_CASE)
+                .find(text)
+                ?.groupValues
+                ?.getOrNull(1)
+
+        return when {
+            Regex("""кран[-\s]?балк|концев(?:ые|ая)\s+балк|балк[аиуе]?\s+концев|мостов(?:ой|ые)\s+кран|подкранов""", RegexOption.IGNORE_CASE).containsMatchIn(text) -> {
+                val name =
+                    Regex("""кран[-\s]?балк[^\n.]{0,60}|концев(?:ые|ая)\s+балк[^\n.]{0,60}|балк[аиуе]?\s+концев[^\n.]{0,60}|мостов(?:ой|ые)\s+кран[^\n.]{0,60}""", RegexOption.IGNORE_CASE)
+                        .find(text)
+                        ?.value
+                        ?.trim()
+                        ?.trimEnd('.', ',', ';')
+                        ?: "Кран-балка (из руководства)"
+                val items =
+                    buildJsonArray {
+                        add(item("Визуальный осмотр концевых балок, ходовых колёс и подкранового пути", "inspection", 1, "days", "high", "ежесменно/ежедневно"))
+                        add(item("Смазка открытого редуктора ходовой тележки", "service", 30, "days", "medium", "раз в месяц"))
+                        add(item("Проверка тормозов, концевых выключателей и креплений", "inspection", 90, "days", "high", "ежеквартально"))
+                        add(item("Статическое/динамическое испытание грузоподъёмности", "overhaul", 365, "days", "high", "раз в год"))
+                    }
+                ExtractedPackage(
+                    assetName = name.take(120),
+                    category = "lifting",
+                    description =
+                        "Грузоподъёмное оборудование цеха: кран-балка (опорные/концевые балки) с ходовой частью " +
+                            "по подкрановому пути. Служит для перемещения грузов вдоль пролёта. " +
+                            "По руководству: ежесменный осмотр балок и путей, смазка редуктора тележки, " +
+                            "проверка тормозов и концевых выключателей, ежегодные испытания грузоподъёмности.",
+                    inventoryNo = inventoryNo,
+                    mapTitle = "ППР: $name",
+                    itemsJson = items.toString(),
+                )
             }
-        return ExtractedPackage(
-            assetName = name.take(120),
-            category = "refrigeration",
-            mapTitle = "Карта обслуживания: $name",
-            itemsJson = items.toString(),
-        )
+            Regex("""компрессор""", RegexOption.IGNORE_CASE).containsMatchIn(text) -> {
+                val name =
+                    Regex("""компрессор[^\n]{0,80}""", RegexOption.IGNORE_CASE).find(text)?.value?.trim()
+                        ?: "Компрессорная установка"
+                val items =
+                    buildJsonArray {
+                        add(item("Визуальный осмотр утечек хладагента и масла", "inspection", 1, "days", "high", "ежедневно"))
+                        add(item("Проверка перепада давления на фильтре-осушителе", "inspection", 30, "days", "medium", "30 дней"))
+                        add(item("Замена фильтра-осушителя", "service", 365, "days", "medium", "раз в год"))
+                    }
+                ExtractedPackage(
+                    assetName = name.take(120),
+                    category = "refrigeration",
+                    description =
+                        "Холодильная компрессорная установка: нагнетает хладагент в контур охлаждения. " +
+                            "Критичны герметичность, масло и фильтр-осушитель. " +
+                            "По руководству: ежедневный контроль утечек, проверка перепада на фильтре, " +
+                            "плановая замена фильтра-осушителя.",
+                    inventoryNo = inventoryNo,
+                    mapTitle = "ППР: $name",
+                    itemsJson = items.toString(),
+                )
+            }
+            else -> {
+                val firstLine =
+                    text.lineSequence()
+                        .map { it.trim() }
+                        .firstOrNull { it.length > 8 && !it.startsWith("%PDF") }
+                        ?: "Оборудование из руководства"
+                val items =
+                    buildJsonArray {
+                        add(item("Визуальный осмотр состояния оборудования", "inspection", 1, "days", "medium", "ежедневно"))
+                        add(item("Плановое техническое обслуживание по руководству", "service", 30, "days", "medium", "ежемесячно"))
+                        add(item("Расширенная диагностика / ремонт", "overhaul", 365, "days", "high", "ежегодно"))
+                    }
+                ExtractedPackage(
+                    assetName = firstLine.take(120),
+                    category = "general",
+                    description =
+                        "Единица оборудования, распознанная из загруженного руководства по эксплуатации. " +
+                            "Категория пока общая — при подтверждении черновика уточните тип, название и площадку.",
+                    inventoryNo = inventoryNo,
+                    mapTitle = "ППР: ${firstLine.take(80)}",
+                    itemsJson = items.toString(),
+                )
+            }
+        }
     }
 
     private fun item(
@@ -239,6 +309,8 @@ class TechnologistRunner(
                     put("name", extracted.assetName)
                     put("siteId", job.siteId)
                     extracted.category?.let { put("category", it) }
+                    extracted.description?.let { put("description", it) }
+                    extracted.inventoryNo?.let { put("inventoryNo", it) }
                     put("documentIds", buildJsonArray { add(kotlinx.serialization.json.JsonPrimitive(job.documentId)) })
                 }
             val assetCall =
