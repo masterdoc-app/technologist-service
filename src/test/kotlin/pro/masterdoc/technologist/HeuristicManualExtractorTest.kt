@@ -32,4 +32,40 @@ class HeuristicManualExtractorTest {
         assertEquals("refrigeration", pack.category)
         assertTrue(pack.assetName.contains("компрессор", ignoreCase = true))
     }
+
+    @Test
+    fun extractsInventoryNumber() {
+        val text =
+            """
+            Паспорт насосного агрегата
+            инв. № А-12
+            Ежедневный осмотр и смазка подшипников.
+            """.trimIndent()
+        val pack = HeuristicManualExtractor.extract(text, "site-1", "doc-1")
+        assertEquals("А-12", pack.inventoryNo)
+    }
+
+    @Test
+    fun generalCategoryWhenNoCraneOrCompressorKeywords() {
+        val text =
+            """
+            Руководство по эксплуатации насосного агрегата
+            Техническое обслуживание по регламенту предприятия.
+            """.trimIndent()
+        val pack = HeuristicManualExtractor.extract(text, "site-1", "doc-1")
+        assertEquals("general", pack.category)
+    }
+
+    @Test
+    fun usesFirstLongLineAsAssetName() {
+        val text =
+            """
+            Кратко
+            Насосный агрегат центробежный типа НЦ-100
+            Подробное описание режимов работы и обслуживания.
+            """.trimIndent()
+        val pack = HeuristicManualExtractor.extract(text, "site-1", "doc-1")
+        assertEquals("general", pack.category)
+        assertTrue(pack.assetName.contains("Насосный агрегат", ignoreCase = true))
+    }
 }
