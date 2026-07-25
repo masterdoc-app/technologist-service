@@ -3,7 +3,7 @@ services:
     build:
       context: ..
       dockerfile: Dockerfile
-    image: masterdoc-technologist-service:latest
+    image: ${SERVICE_IMAGE:-masterdoc-technologist-service:latest}
     restart: unless-stopped
     ports:
       - "${TECHNOLOGIST_SERVICE_PORT:-8095}:8095"
