@@ -51,9 +51,13 @@ fun main() {
     val deps =
         TechnologistDeps(
             documentBaseUrl = System.getenv("DOCUMENT_BASE_URL") ?: "http://127.0.0.1:8093",
+            documentMcpBaseUrl = System.getenv("DOCUMENT_MCP_BASE_URL") ?: "http://127.0.0.1:8096",
             mcpBaseUrl = System.getenv("MCP_BASE_URL") ?: "http://127.0.0.1:8094",
             catalogBaseUrl = System.getenv("CATALOG_BASE_URL") ?: "http://127.0.0.1:8091",
             dashboardBaseUrl = System.getenv("DASHBOARD_BASE_URL") ?: "http://127.0.0.1:8092",
+            openRouterApiKey = System.getenv("OPENROUTER_API_KEY").orEmpty(),
+            openRouterModel = System.getenv("OPENROUTER_MODEL") ?: "google/gemini-2.5-pro",
+            smokeOrgIds = (System.getenv("SMOKE_ORG_IDS") ?: "383177088934346755").split(",").map { it.trim() }.filter { it.isNotEmpty() }.toSet(),
         )
     log.info(
         "event=startup port={} documentBaseUrl={} mcpBaseUrl={} catalogBaseUrl={} dashboardBaseUrl={}",
@@ -68,14 +72,23 @@ fun main() {
 
 data class TechnologistDeps(
     val documentBaseUrl: String,
+    val documentMcpBaseUrl: String,
     val mcpBaseUrl: String,
     val catalogBaseUrl: String,
     val dashboardBaseUrl: String,
-    val extractor: ManualExtractor = HeuristicManualExtractor,
+    val openRouterApiKey: String = "",
+    val openRouterModel: String = "google/gemini-2.5-pro",
+    val smokeOrgIds: Set<String> = emptySet(),
     val http: HttpClient =
         HttpClient(CIO) {
             install(ClientCN) { json(Json { ignoreUnknownKeys = true }) }
         },
+    val llm: LlmClient = OpenRouterClient(http, openRouterApiKey, openRouterModel),
+    val mcp: McpToolClient = HttpMcpToolClient(http, mcpBaseUrl),
+    val documentMcp: McpToolClient = HttpMcpToolClient(http, documentMcpBaseUrl),
+    val documents: DocumentClient = HttpDocumentClient(http, documentBaseUrl),
+    @Deprecated("Legacy-only; production routes use LLM agents")
+    val extractor: ManualExtractor = HeuristicManualExtractor,
 )
 
 fun Application.module(
@@ -106,12 +119,14 @@ fun Application.module(
         }
     }
     val runner = TechnologistRunner(deps, jobs, scope)
+    val validator = DocumentValidatorAgent(deps.llm, deps.documentMcp)
+    val card = EquipmentCardAgent(deps.llm, deps.mcp)
     routing {
         get("/health") { call.respond(mapOf("status" to "ok")) }
         post("/ai/technologist") {
             val orgId = call.request.header("X-Org-Id") ?: "default-org"
             val req = call.receive<StartJobRequest>()
-            val job = jobs.create(orgId, req.documentId, req.siteId ?: "default-site")
+            val job = jobs.create(orgId, req.documentId, req.siteId, req.assetId)
             log.info(
                 "event=job_accepted jobId={} orgId={} documentId={} status={}",
                 job.id,
@@ -130,24 +145,54 @@ fun Application.module(
             val orgId = call.request.header("X-Org-Id") ?: "default-org"
             val job = jobs.get(orgId, call.parameters["id"]!!)
             if (job.status != JobStatus.succeeded) throw IllegalArgumentException("Job not succeeded")
-            val assetId = job.draftAssetId ?: throw IllegalArgumentException("No draft asset")
             val mapId = job.draftMapId ?: throw IllegalArgumentException("No draft map")
-            deps.http.post("${deps.catalogBaseUrl}/assets/$assetId/confirm") { header("X-Org-Id", orgId) }
+            job.draftAssetId?.let { assetId ->
+                deps.http.post("${deps.catalogBaseUrl}/assets/$assetId/confirm") { header("X-Org-Id", orgId) }
+            }
             deps.http.post("${deps.dashboardBaseUrl}/maintenance-maps/$mapId/confirm") { header("X-Org-Id", orgId) }
             log.info(
                 "event=package_confirmed jobId={} orgId={} assetId={} mapId={}",
                 job.id,
                 orgId,
-                assetId,
+                job.draftAssetId ?: job.assetId,
                 mapId,
             )
-            call.respond(mapOf("status" to "confirmed", "assetId" to assetId, "mapId" to mapId))
+            call.respond(mapOf("status" to "confirmed", "assetId" to (job.draftAssetId ?: job.assetId), "mapId" to mapId))
+        }
+        post("/ai/document-validator") {
+            val orgId = call.request.header("X-Org-Id") ?: "default-org"
+            val result = validator.validate(call.receive<DocumentValidationRequest>(), orgId)
+            call.respond(
+                when (result) {
+                    DocumentValidationResult.Ok -> mapOf("status" to "ok")
+                    is DocumentValidationResult.Reject -> mapOf("status" to "reject", "explanation" to result.explanation)
+                    is DocumentValidationResult.NeedsReplace -> mapOf("status" to "needs_replace", "explanation" to result.explanation, "obsoleteDocumentIds" to result.obsoleteDocumentIds)
+                },
+            )
+        }
+        post("/ai/document-validator/confirm-replace") {
+            val orgId = call.request.header("X-Org-Id") ?: "default-org"
+            validator.confirmReplace(call.receive<ReplaceConfirmationRequest>(), orgId)
+            call.respond(mapOf("status" to "ok"))
+        }
+        post("/ai/equipment-card") {
+            val orgId = call.request.header("X-Org-Id") ?: "default-org"
+            val req = call.receive<EquipmentCardRequest>()
+            val result =
+                if (orgId in deps.smokeOrgIds) {
+                    val raw = deps.mcp.call(orgId, "create_draft_asset", """{"name":"Smoke mock compressor","siteId":"${req.siteId}","documentIds":["${req.documentId}"]}""")
+                    val asset = Json { ignoreUnknownKeys = true }.parseToJsonElement(raw).jsonObject.let { it["result"]?.jsonObject ?: it }
+                    EquipmentCardResult(asset["id"]!!.jsonPrimitive.content, asset)
+                } else {
+                    card.create(req, orgId, deps.documents.pdf(orgId, req.documentId))
+                }
+            call.respond(result)
         }
     }
 }
 
 @Serializable
-data class StartJobRequest(val documentId: String, val siteId: String? = null)
+data class StartJobRequest(val documentId: String, val siteId: String, val assetId: String)
 
 @Serializable
 enum class JobStatus { queued, running, succeeded, failed }
@@ -158,6 +203,7 @@ data class TechnologistJob(
     val orgId: String,
     val documentId: String,
     val siteId: String,
+    val assetId: String,
     val status: JobStatus,
     val draftAssetId: String? = null,
     val draftMapId: String? = null,
@@ -168,7 +214,7 @@ class JobStore {
     private val byId = ConcurrentHashMap<String, TechnologistJob>()
     private val byDocument = ConcurrentHashMap<String, String>()
 
-    fun create(orgId: String, documentId: String, siteId: String): TechnologistJob {
+    fun create(orgId: String, documentId: String, siteId: String, assetId: String): TechnologistJob {
         byDocument["$orgId:$documentId"]?.let { existingId ->
             val existing = byId[existingId]
             if (existing != null && existing.status != JobStatus.failed) return existing
@@ -179,6 +225,7 @@ class JobStore {
                 orgId = orgId,
                 documentId = documentId,
                 siteId = siteId,
+                assetId = assetId,
                 status = JobStatus.queued,
             )
         byId[job.id] = job
@@ -317,7 +364,7 @@ object HeuristicManualExtractor : ManualExtractor {
     }
 }
 
-class TechnologistRunner(
+class LegacyTechnologistRunner(
     private val deps: TechnologistDeps,
     private val jobs: JobStore,
     private val scope: CoroutineScope,

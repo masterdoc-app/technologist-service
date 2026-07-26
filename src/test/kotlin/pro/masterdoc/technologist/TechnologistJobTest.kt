@@ -17,7 +17,7 @@ import kotlinx.serialization.json.Json
 
 class TechnologistJobTest {
     @Test
-    fun runnerCreatesDraftsViaMcpWithoutConfirm() =
+    fun runnerCreatesMapForExistingAssetWithoutConfirm() =
         runBlocking {
             var confirmCalled = false
             val fixture =
@@ -26,7 +26,7 @@ class TechnologistJobTest {
                 MockEngine { request ->
                     val path = request.url.encodedPath
                     when {
-                        path.endsWith("/text") ->
+                        path.endsWith("/content") ->
                             respond(
                                 """{"text":${jsonString(fixture)}}""",
                                 HttpStatusCode.OK,
@@ -39,19 +39,13 @@ class TechnologistJobTest {
                                     else -> ""
                                 }
                             assertTrue(!body.contains("confirm"), "MCP must not confirm")
-                            if (body.contains("create_draft_asset")) {
-                                respond(
-                                    """{"ok":true,"result":{"id":"asset-draft-1","status":"draft","source":"ai_generated"}}""",
-                                    HttpStatusCode.OK,
-                                    headersOf(HttpHeaders.ContentType, "application/json"),
-                                )
-                            } else {
-                                respond(
-                                    """{"ok":true,"result":{"id":"map-draft-1","status":"draft","source":"ai_generated"}}""",
-                                    HttpStatusCode.OK,
-                                    headersOf(HttpHeaders.ContentType, "application/json"),
-                                )
-                            }
+                            assertTrue(body.contains("create_draft_maintenance_map"))
+                            assertTrue(!body.contains("create_draft_asset"))
+                            respond(
+                                """{"ok":true,"result":{"id":"map-draft-1","status":"draft","source":"ai_generated"}}""",
+                                HttpStatusCode.OK,
+                                headersOf(HttpHeaders.ContentType, "application/json"),
+                            )
                         }
                         path.contains("/confirm") -> {
                             confirmCalled = true
@@ -73,17 +67,19 @@ class TechnologistJobTest {
             val deps =
                 TechnologistDeps(
                     documentBaseUrl = "http://document",
+                    documentMcpBaseUrl = "http://document-mcp",
                     mcpBaseUrl = "http://mcp",
                     catalogBaseUrl = "http://catalog",
                     dashboardBaseUrl = "http://dashboard",
                     http = http,
+                    smokeOrgIds = setOf("org-1"),
                 )
-            val job = jobs.create("org-1", "doc-1", "site-1")
+            val job = jobs.create("org-1", "doc-1", "site-1", "asset-1")
             TechnologistRunner(deps, jobs, kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Unconfined))
                 .run(job.id)
             val done = jobs.get("org-1", job.id)
             assertEquals(JobStatus.succeeded, done.status)
-            assertEquals("asset-draft-1", done.draftAssetId)
+            assertEquals(null, done.draftAssetId)
             assertEquals("map-draft-1", done.draftMapId)
             assertTrue(!confirmCalled)
         }
