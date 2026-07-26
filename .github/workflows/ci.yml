@@ -64,14 +64,24 @@ jobs:
           ssh-keyscan -H "$HOST" >> ~/.ssh/known_hosts
 
       - name: Build runtime .env
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
         run: |
           printf '%s\n' \
             'TECHNOLOGIST_SERVICE_PORT=8095' \
             'DOCUMENT_BASE_URL=http://host.docker.internal:8093' \
+            'DOCUMENT_MCP_BASE_URL=http://host.docker.internal:8096' \
             'MCP_BASE_URL=http://host.docker.internal:8094' \
             'CATALOG_BASE_URL=http://host.docker.internal:8091' \
             'DASHBOARD_BASE_URL=http://host.docker.internal:8092' \
+            'OPENROUTER_MODEL=google/gemini-2.5-pro' \
+            'SMOKE_ORG_IDS=383177088934346755' \
             > runtime.env
+          if [ -n "${OPENROUTER_API_KEY:-}" ]; then
+            printf 'OPENROUTER_API_KEY=%s\n' "$OPENROUTER_API_KEY" >> runtime.env
+          else
+            echo "OPENROUTER_API_KEY secret missing — non-smoke LLM calls will fail until set"
+          fi
           chmod 600 runtime.env
 
       - name: Rsync deploy files and load image
