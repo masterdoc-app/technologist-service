@@ -100,6 +100,59 @@ class AgentsTest {
 
         assertEquals(listOf("delete_document", "delete_document"), tools.calls)
     }
+
+    @Test
+    fun enrichToolArgumentsInjectsMissingDocumentId() {
+        val enriched = enrichToolArguments("get_document_meta", "{}", mapOf("documentId" to "doc-9"))
+        assertTrue(enriched.contains("\"documentId\":\"doc-9\""))
+    }
+
+    @Test
+    fun validatorRejectsTinyPdfWithoutLlm() = runBlocking {
+        val llm = FakeLlm("""{"status":"ok"}""", failOnCall = true)
+        val agent = DocumentValidatorAgent(llm, RecordingTools("""{"ok":true}"""))
+
+        val result = agent.validate(DocumentValidationRequest("doc-1", "site-1"), "org-1", ByteArray(45))
+
+        assertTrue(result is DocumentValidationResult.Reject)
+        assertEquals(0, llm.calls)
+    }
+
+    @Test
+    fun validatorRetriesWhenFirstContentIsNull() = runBlocking {
+        val llm =
+            SequencingLlm(
+                listOf(
+                    LlmResponse("null"),
+                    LlmResponse("""{"status":"reject","explanation":"Not a manual"}"""),
+                ),
+            )
+        val agent = DocumentValidatorAgent(llm)
+
+        val result = agent.validate(DocumentValidationRequest("doc-1", "site-1"), "org-1")
+
+        assertEquals(DocumentValidationResult.Reject("Not a manual"), result)
+        assertEquals(2, llm.calls)
+    }
+
+    @Test
+    fun validatorInjectsDocumentIdIntoMcpCall() = runBlocking {
+        val tools = RecordingTools("""{"ok":true,"result":{"id":"doc-1"}}""")
+        val llm =
+            SequencingLlm(
+                listOf(
+                    LlmResponse("", listOf(LlmToolCall("get_document_meta", "{}"))),
+                    LlmResponse("""{"status":"ok"}"""),
+                ),
+            )
+        val agent = DocumentValidatorAgent(llm, tools)
+
+        val result = agent.validate(DocumentValidationRequest("doc-1", "site-1"), "org-1", ByteArray(512) { 1 })
+
+        assertEquals(DocumentValidationResult.Ok, result)
+        assertEquals(listOf("get_document_meta"), tools.calls)
+        assertTrue(tools.arguments.single().contains("\"documentId\":\"doc-1\""))
+    }
 }
 
 private class FakeLlm(
@@ -112,6 +165,15 @@ private class FakeLlm(
         calls++
         if (failOnCall) error("OpenRouter must not be called")
         return LlmResponse(content, if (calls == 1) toolCalls else emptyList())
+    }
+}
+
+private class SequencingLlm(private val responses: List<LlmResponse>) : LlmClient {
+    var calls = 0
+    override suspend fun complete(request: LlmRequest): LlmResponse {
+        val index = calls.coerceAtMost(responses.lastIndex)
+        calls++
+        return responses[index]
     }
 }
 

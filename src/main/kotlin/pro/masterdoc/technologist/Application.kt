@@ -54,7 +54,7 @@ fun main() {
             catalogBaseUrl = System.getenv("CATALOG_BASE_URL") ?: "http://127.0.0.1:8091",
             dashboardBaseUrl = System.getenv("DASHBOARD_BASE_URL") ?: "http://127.0.0.1:8092",
             openRouterApiKey = System.getenv("OPENROUTER_API_KEY").orEmpty(),
-            openRouterModel = System.getenv("OPENROUTER_MODEL") ?: "google/gemini-2.5-pro",
+            openRouterModel = System.getenv("OPENROUTER_MODEL") ?: "google/gemini-2.5-flash",
             openRouterHttpsProxy = openRouterHttpsProxy,
             smokeOrgIds = (System.getenv("SMOKE_ORG_IDS") ?: "383177088934346755").split(",").map { it.trim() }.filter { it.isNotEmpty() }.toSet(),
         )
@@ -97,7 +97,7 @@ data class TechnologistDeps(
     val catalogBaseUrl: String,
     val dashboardBaseUrl: String,
     val openRouterApiKey: String = "",
-    val openRouterModel: String = "google/gemini-2.5-pro",
+    val openRouterModel: String = "google/gemini-2.5-flash",
     val openRouterHttpsProxy: String? = null,
     val smokeOrgIds: Set<String> = emptySet(),
     val http: HttpClient =
