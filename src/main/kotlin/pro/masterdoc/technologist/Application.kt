@@ -51,12 +51,16 @@ fun main() {
             smokeOrgIds = (System.getenv("SMOKE_ORG_IDS") ?: "383177088934346755").split(",").map { it.trim() }.filter { it.isNotEmpty() }.toSet(),
         )
     log.info(
-        "event=startup port={} documentBaseUrl={} mcpBaseUrl={} catalogBaseUrl={} dashboardBaseUrl={}",
+        "event=startup port={} documentBaseUrl={} documentMcpBaseUrl={} mcpBaseUrl={} catalogBaseUrl={} dashboardBaseUrl={} openRouterModel={} openRouterKeyConfigured={} smokeOrgIds={}",
         port,
         deps.documentBaseUrl,
+        deps.documentMcpBaseUrl,
         deps.mcpBaseUrl,
         deps.catalogBaseUrl,
         deps.dashboardBaseUrl,
+        deps.openRouterModel,
+        deps.openRouterApiKey.isNotBlank(),
+        deps.smokeOrgIds.joinToString(","),
     )
     embeddedServer(Netty, port = port, host = "0.0.0.0") { module(deps) }.start(wait = true)
 }
@@ -117,11 +121,14 @@ fun Application.module(
             val req = call.receive<StartJobRequest>()
             val job = jobs.create(orgId, req.documentId, req.siteId, req.assetId)
             log.info(
-                "event=job_accepted jobId={} orgId={} documentId={} status={}",
+                "event=job_accepted jobId={} orgId={} documentId={} siteId={} assetId={} status={} smoke={}",
                 job.id,
                 job.orgId,
                 job.documentId,
+                job.siteId,
+                job.assetId,
                 job.status,
+                orgId in deps.smokeOrgIds,
             )
             if (job.status == JobStatus.queued) runner.enqueue(job.id)
             call.respond(HttpStatusCode.Accepted, job)
@@ -151,12 +158,42 @@ fun Application.module(
         post("/ai/document-validator") {
             val orgId = call.request.header("X-Org-Id") ?: "default-org"
             val req = call.receive<DocumentValidationRequest>()
+            val smoke = orgId in deps.smokeOrgIds
+            log.info(
+                "event=validator_started orgId={} documentId={} siteId={} assetId={} smoke={}",
+                orgId,
+                req.documentId,
+                req.siteId,
+                req.assetId,
+                smoke,
+            )
             val result =
-                if (orgId in deps.smokeOrgIds) {
+                if (smoke) {
                     DocumentValidationResult.Ok
                 } else {
-                    validator.validate(req, orgId, deps.documents.pdf(orgId, req.documentId))
+                    val pdf = deps.documents.pdf(orgId, req.documentId)
+                    log.info("event=validator_pdf_loaded orgId={} documentId={} pdfBytes={}", orgId, req.documentId, pdf.size)
+                    validator.validate(req, orgId, pdf)
                 }
+            when (result) {
+                DocumentValidationResult.Ok ->
+                    log.info("event=validator_ok orgId={} documentId={} smoke={}", orgId, req.documentId, smoke)
+                is DocumentValidationResult.Reject ->
+                    log.warn(
+                        "event=validator_reject orgId={} documentId={} explanation={}",
+                        orgId,
+                        req.documentId,
+                        result.explanation.take(500),
+                    )
+                is DocumentValidationResult.NeedsReplace ->
+                    log.info(
+                        "event=validator_needs_replace orgId={} documentId={} obsoleteCount={} explanation={}",
+                        orgId,
+                        req.documentId,
+                        result.obsoleteDocumentIds.size,
+                        result.explanation.take(500),
+                    )
+            }
             call.respond(
                 when (result) {
                     DocumentValidationResult.Ok -> mapOf("status" to "ok")
@@ -172,20 +209,45 @@ fun Application.module(
         }
         post("/ai/document-validator/confirm-replace") {
             val orgId = call.request.header("X-Org-Id") ?: "default-org"
-            validator.confirmReplace(call.receive<ReplaceConfirmationRequest>(), orgId)
+            val req = call.receive<ReplaceConfirmationRequest>()
+            log.info(
+                "event=validator_replace_started orgId={} documentId={} obsoleteCount={}",
+                orgId,
+                req.documentId,
+                req.obsoleteDocumentIds.size,
+            )
+            validator.confirmReplace(req, orgId)
+            log.info("event=validator_replace_ok orgId={} documentId={}", orgId, req.documentId)
             call.respond(mapOf("status" to "ok"))
         }
         post("/ai/equipment-card") {
             val orgId = call.request.header("X-Org-Id") ?: "default-org"
             val req = call.receive<EquipmentCardRequest>()
+            val smoke = orgId in deps.smokeOrgIds
+            log.info(
+                "event=equipment_card_started orgId={} documentId={} siteId={} smoke={}",
+                orgId,
+                req.documentId,
+                req.siteId,
+                smoke,
+            )
             val result =
-                if (orgId in deps.smokeOrgIds) {
+                if (smoke) {
                     val raw = deps.mcp.call(orgId, "create_draft_asset", """{"name":"Smoke mock compressor","siteId":"${req.siteId}","documentIds":["${req.documentId}"]}""")
                     val asset = Json { ignoreUnknownKeys = true }.parseToJsonElement(raw).jsonObject.let { it["result"]?.jsonObject ?: it }
                     EquipmentCardResult(asset["id"]!!.jsonPrimitive.content, asset)
                 } else {
-                    card.create(req, orgId, deps.documents.pdf(orgId, req.documentId))
+                    val pdf = deps.documents.pdf(orgId, req.documentId)
+                    log.info("event=equipment_card_pdf_loaded orgId={} documentId={} pdfBytes={}", orgId, req.documentId, pdf.size)
+                    card.create(req, orgId, pdf)
                 }
+            log.info(
+                "event=equipment_card_ok orgId={} documentId={} draftAssetId={} smoke={}",
+                orgId,
+                req.documentId,
+                result.draftAssetId,
+                smoke,
+            )
             call.respond(result)
         }
     }

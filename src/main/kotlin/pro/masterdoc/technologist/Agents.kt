@@ -12,7 +12,6 @@ import io.ktor.http.contentType
 import java.util.Base64
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
@@ -21,6 +20,9 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import org.slf4j.LoggerFactory
+
+private val log = LoggerFactory.getLogger("pro.masterdoc.technologist.agents")
 
 @Serializable
 data class DocumentValidationRequest(val documentId: String, val siteId: String, val assetId: String? = null)
@@ -60,12 +62,29 @@ interface McpToolClient {
 }
 
 class HttpMcpToolClient(private val http: HttpClient, private val baseUrl: String) : McpToolClient {
-    override suspend fun call(orgId: String, tool: String, argumentsJson: String): String =
-        http.post("$baseUrl/mcp/tools/call") {
-            header("X-Org-Id", orgId)
-            contentType(ContentType.Application.Json)
-            setBody("""{"name":${JsonPrimitive(tool)},"arguments":$argumentsJson}""")
-        }.bodyAsText()
+    override suspend fun call(orgId: String, tool: String, argumentsJson: String): String {
+        log.info("event=mcp_call orgId={} tool={} baseUrl={}", orgId, tool, baseUrl)
+        val response =
+            http.post("$baseUrl/mcp/tools/call") {
+                header("X-Org-Id", orgId)
+                contentType(ContentType.Application.Json)
+                setBody("""{"name":${JsonPrimitive(tool)},"arguments":$argumentsJson}""")
+            }
+        val body = response.bodyAsText()
+        val ok = response.status.value in 200..299 && !body.contains("\"ok\":false")
+        if (ok) {
+            log.info("event=mcp_ok orgId={} tool={} httpStatus={} bodyChars={}", orgId, tool, response.status.value, body.length)
+        } else {
+            log.warn(
+                "event=mcp_fail orgId={} tool={} httpStatus={} body={}",
+                orgId,
+                tool,
+                response.status.value,
+                body.take(400),
+            )
+        }
+        return body
+    }
 }
 
 data class LlmToolCall(val name: String, val arguments: String, val id: String = name)
@@ -91,6 +110,13 @@ class OpenRouterClient(
 
     override suspend fun complete(request: LlmRequest): LlmResponse {
         require(apiKey.isNotBlank()) { "OPENROUTER_API_KEY is not configured" }
+        log.info(
+            "event=openrouter_request model={} pdfBytes={} tools={} priorToolResults={}",
+            model,
+            request.pdf?.size ?: 0,
+            request.tools.joinToString(","),
+            request.toolResults.size,
+        )
         val content =
             request.pdf?.let { pdf ->
                 buildJsonArray {
@@ -149,13 +175,23 @@ class OpenRouterClient(
                 contentType(ContentType.Application.Json)
                 setBody(body.toString())
             }
-        require(response.status.value in 200..299) { "OpenRouter returned ${response.status.value}: ${response.bodyAsText()}" }
-        val message = json.parseToJsonElement(response.bodyAsText()).jsonObject["choices"]!!.jsonArray[0].jsonObject["message"]!!.jsonObject
+        val responseText = response.bodyAsText()
+        if (response.status.value !in 200..299) {
+            log.error("event=openrouter_fail httpStatus={} body={}", response.status.value, responseText.take(500))
+            error("OpenRouter returned ${response.status.value}: $responseText")
+        }
+        val message = json.parseToJsonElement(responseText).jsonObject["choices"]!!.jsonArray[0].jsonObject["message"]!!.jsonObject
         val calls =
             message["tool_calls"]?.jsonArray?.map { call ->
                 val function = call.jsonObject["function"]!!.jsonObject
                 LlmToolCall(function["name"]!!.jsonPrimitive.content, function["arguments"]!!.jsonPrimitive.content, call.jsonObject["id"]!!.jsonPrimitive.content)
             }.orEmpty()
+        log.info(
+            "event=openrouter_ok httpStatus={} toolCalls={} contentChars={}",
+            response.status.value,
+            calls.joinToString(",") { it.name }.ifEmpty { "-" },
+            message["content"]?.jsonPrimitive?.content.orEmpty().length,
+        )
         return LlmResponse(message["content"]?.jsonPrimitive?.content.orEmpty(), calls)
     }
 }
@@ -197,6 +233,7 @@ class DocumentValidatorAgent(private val llm: LlmClient, private val mcp: McpToo
                     mcp,
                     orgId,
                     LlmRequest(system = prompt, pdf = pdf, tools = tools),
+                    agent = "validator",
                 )
             }
         val jsonText = extractJsonObject(content)
@@ -234,13 +271,22 @@ private suspend fun runToolLoopUntilContent(
     mcp: McpToolClient,
     orgId: String,
     request: LlmRequest,
+    agent: String,
 ): String {
     var current = request
-    repeat(8) {
+    repeat(8) { iteration ->
         val response = llm.complete(current)
         if (response.toolCalls.isEmpty()) {
+            log.info("event=agent_loop_done agent={} orgId={} iterations={}", agent, orgId, iteration + 1)
             return response.content
         }
+        log.info(
+            "event=agent_loop_tools agent={} orgId={} iteration={} tools={}",
+            agent,
+            orgId,
+            iteration + 1,
+            response.toolCalls.joinToString(",") { it.name },
+        )
         val results = mutableListOf<String>()
         response.toolCalls.forEach { call ->
             require(call.name in current.tools) { "Tool ${call.name} is not permitted" }
@@ -256,12 +302,23 @@ private suspend fun runToolLoop(
     mcp: McpToolClient,
     orgId: String,
     request: LlmRequest,
+    agent: String,
 ): List<Pair<LlmToolCall, String>> {
     val results = mutableListOf<Pair<LlmToolCall, String>>()
     var current = request
-    repeat(8) {
+    repeat(8) { iteration ->
         val response = llm.complete(current)
-        if (response.toolCalls.isEmpty()) return results
+        if (response.toolCalls.isEmpty()) {
+            log.info("event=agent_loop_done agent={} orgId={} iterations={} toolCalls={}", agent, orgId, iteration + 1, results.size)
+            return results
+        }
+        log.info(
+            "event=agent_loop_tools agent={} orgId={} iteration={} tools={}",
+            agent,
+            orgId,
+            iteration + 1,
+            response.toolCalls.joinToString(",") { it.name },
+        )
         response.toolCalls.forEach { call ->
             require(call.name in current.tools) { "Tool ${call.name} is not permitted" }
             results += call to mcp.call(orgId, call.name, call.arguments)
@@ -285,6 +342,7 @@ class EquipmentCardAgent(private val llm: LlmClient, private val mcp: McpToolCli
                     pdf,
                     tools = setOf("create_draft_asset"),
                 ),
+                agent = "equipment_card",
             )
         val result = calls.singleOrNull()?.second ?: throw IllegalStateException("LLM did not create a draft asset")
         val asset = json.parseToJsonElement(result).jsonObject.let { it["result"]?.jsonObject ?: it }
@@ -306,6 +364,7 @@ class TechnologistAgent(private val llm: LlmClient, private val mcp: McpToolClie
                     pdf,
                     tools = setOf("create_draft_maintenance_map", "get_document_meta"),
                 ),
+                agent = "technologist",
             )
         val result = calls.lastOrNull { it.first.name == "create_draft_maintenance_map" }?.second
             ?: throw IllegalStateException("LLM did not create a draft maintenance map")

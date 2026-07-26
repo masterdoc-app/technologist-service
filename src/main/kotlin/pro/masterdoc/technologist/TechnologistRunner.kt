@@ -7,6 +7,9 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import org.slf4j.LoggerFactory
+
+private val log = LoggerFactory.getLogger("pro.masterdoc.technologist.runner")
 
 class TechnologistRunner(
     private val deps: TechnologistDeps,
@@ -20,16 +23,34 @@ class TechnologistRunner(
     suspend fun run(jobId: String) {
         val job = jobs.getById(jobId)
         jobs.update(jobId) { it.copy(status = JobStatus.running) }
+        val smoke = job.orgId in deps.smokeOrgIds
+        log.info(
+            "event=job_started jobId={} orgId={} documentId={} siteId={} assetId={} smoke={}",
+            job.id,
+            job.orgId,
+            job.documentId,
+            job.siteId,
+            job.assetId,
+            smoke,
+        )
         try {
             val mapId =
-                if (job.orgId in deps.smokeOrgIds) {
+                if (smoke) {
                     createSmokeMap(job)
                 } else {
                     val pdf = deps.documents.pdf(job.orgId, job.documentId)
+                    log.info(
+                        "event=job_pdf_loaded jobId={} documentId={} pdfBytes={}",
+                        job.id,
+                        job.documentId,
+                        pdf.size,
+                    )
                     TechnologistAgent(deps.llm, deps.mcp).createMap(job.documentId, job.siteId, job.assetId, job.orgId, pdf)
                 }
             jobs.update(jobId) { it.copy(status = JobStatus.succeeded, draftMapId = mapId, error = null) }
+            log.info("event=job_succeeded jobId={} draftMapId={} smoke={}", jobId, mapId, smoke)
         } catch (e: Exception) {
+            log.error("event=job_failed jobId={} message={}", jobId, e.message)
             jobs.update(jobId) { it.copy(status = JobStatus.failed, error = e.message) }
         }
     }
