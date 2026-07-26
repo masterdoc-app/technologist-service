@@ -37,9 +37,30 @@ class TechnologistRunner(
     private suspend fun createSmokeMap(job: TechnologistJob): String {
         val items =
             buildJsonArray {
-                add(buildJsonObject { put("title", "Visual inspection"); put("kind", "inspection"); put("interval", buildJsonObject { put("every", 1); put("unit", "days") }) })
-                add(buildJsonObject { put("title", "Routine service"); put("kind", "service"); put("interval", buildJsonObject { put("every", 30); put("unit", "days") }) })
-                add(buildJsonObject { put("title", "Annual overhaul"); put("kind", "overhaul"); put("interval", buildJsonObject { put("every", 365); put("unit", "days") }) })
+                add(
+                    buildJsonObject {
+                        put("title", "Visual inspection")
+                        put("kind", "inspection")
+                        put("interval", buildJsonObject { put("every", 1); put("unit", "days") })
+                        put("criticality", "medium")
+                    },
+                )
+                add(
+                    buildJsonObject {
+                        put("title", "Routine service")
+                        put("kind", "service")
+                        put("interval", buildJsonObject { put("every", 30); put("unit", "days") })
+                        put("criticality", "medium")
+                    },
+                )
+                add(
+                    buildJsonObject {
+                        put("title", "Annual overhaul")
+                        put("kind", "overhaul")
+                        put("interval", buildJsonObject { put("every", 365); put("unit", "days") })
+                        put("criticality", "high")
+                    },
+                )
             }
         val result =
             deps.mcp.call(

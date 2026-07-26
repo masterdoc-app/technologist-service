@@ -3,14 +3,9 @@ package pro.masterdoc.technologist
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO
 import io.ktor.client.plugins.contentnegotiation.ContentNegotiation as ClientCN
-import io.ktor.client.request.get
 import io.ktor.client.request.header
 import io.ktor.client.request.post
-import io.ktor.client.request.setBody
-import io.ktor.client.statement.bodyAsText
-import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
-import io.ktor.http.contentType
 import io.ktor.serialization.kotlinx.json.json
 import io.ktor.server.application.Application
 import io.ktor.server.application.call
@@ -31,14 +26,10 @@ import io.ktor.server.routing.post
 import io.ktor.server.routing.routing
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.buildJsonArray
-import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
-import kotlinx.serialization.json.put
 import org.slf4j.LoggerFactory
 import org.slf4j.event.Level
 import java.util.UUID
@@ -87,8 +78,6 @@ data class TechnologistDeps(
     val mcp: McpToolClient = HttpMcpToolClient(http, mcpBaseUrl),
     val documentMcp: McpToolClient = HttpMcpToolClient(http, documentMcpBaseUrl),
     val documents: DocumentClient = HttpDocumentClient(http, documentBaseUrl),
-    @Deprecated("Legacy-only; production routes use LLM agents")
-    val extractor: ManualExtractor = HeuristicManualExtractor,
 )
 
 fun Application.module(
@@ -161,12 +150,23 @@ fun Application.module(
         }
         post("/ai/document-validator") {
             val orgId = call.request.header("X-Org-Id") ?: "default-org"
-            val result = validator.validate(call.receive<DocumentValidationRequest>(), orgId)
+            val req = call.receive<DocumentValidationRequest>()
+            val result =
+                if (orgId in deps.smokeOrgIds) {
+                    DocumentValidationResult.Ok
+                } else {
+                    validator.validate(req, orgId, deps.documents.pdf(orgId, req.documentId))
+                }
             call.respond(
                 when (result) {
                     DocumentValidationResult.Ok -> mapOf("status" to "ok")
                     is DocumentValidationResult.Reject -> mapOf("status" to "reject", "explanation" to result.explanation)
-                    is DocumentValidationResult.NeedsReplace -> mapOf("status" to "needs_replace", "explanation" to result.explanation, "obsoleteDocumentIds" to result.obsoleteDocumentIds)
+                    is DocumentValidationResult.NeedsReplace ->
+                        mapOf(
+                            "status" to "needs_replace",
+                            "explanation" to result.explanation,
+                            "obsoleteDocumentIds" to result.obsoleteDocumentIds,
+                        )
                 },
             )
         }
@@ -245,248 +245,5 @@ class JobStore {
     fun update(id: String, transform: (TechnologistJob) -> TechnologistJob) {
         val current = byId[id] ?: return
         byId[id] = transform(current)
-    }
-}
-
-fun interface ManualExtractor {
-    fun extract(manualText: String, siteId: String, documentId: String): ExtractedPackage
-}
-
-data class ExtractedPackage(
-    val assetName: String,
-    val category: String?,
-    val description: String?,
-    val inventoryNo: String?,
-    val mapTitle: String,
-    val itemsJson: String,
-)
-
-object HeuristicManualExtractor : ManualExtractor {
-    override fun extract(manualText: String, siteId: String, documentId: String): ExtractedPackage {
-        val text = manualText.replace("\r\n", "\n")
-        val inventoryNo =
-            Regex("""(?:инв(?:ентарный)?\.?\s*№|inventory\s*no\.?)\s*[:\s]*([A-Za-zА-Яа-я0-9\-_/]+)""", RegexOption.IGNORE_CASE)
-                .find(text)
-                ?.groupValues
-                ?.getOrNull(1)
-
-        return when {
-            Regex("""кран[-\s]?балк|концев(?:ые|ая)\s+балк|балк[аиуе]?\s+концев|мостов(?:ой|ые)\s+кран|подкранов""", RegexOption.IGNORE_CASE).containsMatchIn(text) -> {
-                val name =
-                    Regex("""кран[-\s]?балк[^\n.]{0,60}|концев(?:ые|ая)\s+балк[^\n.]{0,60}|балк[аиуе]?\s+концев[^\n.]{0,60}|мостов(?:ой|ые)\s+кран[^\n.]{0,60}""", RegexOption.IGNORE_CASE)
-                        .find(text)
-                        ?.value
-                        ?.trim()
-                        ?.trimEnd('.', ',', ';')
-                        ?: "Кран-балка (из руководства)"
-                val items =
-                    buildJsonArray {
-                        add(item("Визуальный осмотр концевых балок, ходовых колёс и подкранового пути", "inspection", 1, "days", "high", "ежесменно/ежедневно"))
-                        add(item("Смазка открытого редуктора ходовой тележки", "service", 30, "days", "medium", "раз в месяц"))
-                        add(item("Проверка тормозов, концевых выключателей и креплений", "inspection", 90, "days", "high", "ежеквартально"))
-                        add(item("Статическое/динамическое испытание грузоподъёмности", "overhaul", 365, "days", "high", "раз в год"))
-                    }
-                ExtractedPackage(
-                    assetName = name.take(120),
-                    category = "lifting",
-                    description =
-                        "Грузоподъёмное оборудование цеха: кран-балка (опорные/концевые балки) с ходовой частью " +
-                            "по подкрановому пути. Служит для перемещения грузов вдоль пролёта. " +
-                            "По руководству: ежесменный осмотр балок и путей, смазка редуктора тележки, " +
-                            "проверка тормозов и концевых выключателей, ежегодные испытания грузоподъёмности.",
-                    inventoryNo = inventoryNo,
-                    mapTitle = "ППР: $name",
-                    itemsJson = items.toString(),
-                )
-            }
-            Regex("""компрессор""", RegexOption.IGNORE_CASE).containsMatchIn(text) -> {
-                val name =
-                    Regex("""компрессор[^\n]{0,80}""", RegexOption.IGNORE_CASE).find(text)?.value?.trim()
-                        ?: "Компрессорная установка"
-                val items =
-                    buildJsonArray {
-                        add(item("Визуальный осмотр утечек хладагента и масла", "inspection", 1, "days", "high", "ежедневно"))
-                        add(item("Проверка перепада давления на фильтре-осушителе", "inspection", 30, "days", "medium", "30 дней"))
-                        add(item("Замена фильтра-осушителя", "service", 365, "days", "medium", "раз в год"))
-                    }
-                ExtractedPackage(
-                    assetName = name.take(120),
-                    category = "refrigeration",
-                    description =
-                        "Холодильная компрессорная установка: нагнетает хладагент в контур охлаждения. " +
-                            "Критичны герметичность, масло и фильтр-осушитель. " +
-                            "По руководству: ежедневный контроль утечек, проверка перепада на фильтре, " +
-                            "плановая замена фильтра-осушителя.",
-                    inventoryNo = inventoryNo,
-                    mapTitle = "ППР: $name",
-                    itemsJson = items.toString(),
-                )
-            }
-            else -> {
-                val firstLine =
-                    text.lineSequence()
-                        .map { it.trim() }
-                        .firstOrNull { it.length > 8 && !it.startsWith("%PDF") }
-                        ?: "Оборудование из руководства"
-                val items =
-                    buildJsonArray {
-                        add(item("Визуальный осмотр состояния оборудования", "inspection", 1, "days", "medium", "ежедневно"))
-                        add(item("Плановое техническое обслуживание по руководству", "service", 30, "days", "medium", "ежемесячно"))
-                        add(item("Расширенная диагностика / ремонт", "overhaul", 365, "days", "high", "ежегодно"))
-                    }
-                ExtractedPackage(
-                    assetName = firstLine.take(120),
-                    category = "general",
-                    description =
-                        "Единица оборудования, распознанная из загруженного руководства по эксплуатации. " +
-                            "Категория пока общая — при подтверждении черновика уточните тип, название и площадку.",
-                    inventoryNo = inventoryNo,
-                    mapTitle = "ППР: ${firstLine.take(80)}",
-                    itemsJson = items.toString(),
-                )
-            }
-        }
-    }
-
-    private fun item(
-        title: String,
-        kind: String,
-        every: Int,
-        unit: String,
-        criticality: String,
-        sourceRef: String,
-    ) = buildJsonObject {
-        put("title", title)
-        put("kind", kind)
-        put("interval", buildJsonObject { put("every", every); put("unit", unit) })
-        put("criticality", criticality)
-        put("sourceRef", sourceRef)
-    }
-}
-
-class LegacyTechnologistRunner(
-    private val deps: TechnologistDeps,
-    private val jobs: JobStore,
-    private val scope: CoroutineScope,
-) {
-    private val json = Json { ignoreUnknownKeys = true }
-
-    fun enqueue(jobId: String) {
-        scope.launch { run(jobId) }
-    }
-
-    suspend fun run(jobId: String) {
-        val job = jobs.getById(jobId)
-        jobs.update(jobId) { it.copy(status = JobStatus.running) }
-        log.info(
-            "event=job_started jobId={} orgId={} documentId={}",
-            job.id,
-            job.orgId,
-            job.documentId,
-        )
-        try {
-            val textResponse =
-                deps.http.get("${deps.documentBaseUrl}/documents/${job.documentId}/text") {
-                    header("X-Org-Id", job.orgId)
-                }
-            val text =
-                if (textResponse.status == HttpStatusCode.OK) {
-                    runCatching {
-                        json.parseToJsonElement(textResponse.bodyAsText()).jsonObject["text"]?.jsonPrimitive?.content
-                    }.getOrNull() ?: textResponse.bodyAsText()
-                } else {
-                    ""
-                }
-            val textChars = text.length
-            if (textResponse.status == HttpStatusCode.OK) {
-                log.info(
-                    "event=document_text_fetch status={} textChars={}",
-                    textResponse.status.value,
-                    textChars,
-                )
-            } else {
-                log.warn(
-                    "event=document_text_fetch status={} textChars={}",
-                    textResponse.status.value,
-                    textChars,
-                )
-            }
-            val extracted = deps.extractor.extract(text.ifBlank { "компрессор" }, job.siteId, job.documentId)
-
-            val assetArgs =
-                buildJsonObject {
-                    put("name", extracted.assetName)
-                    put("siteId", job.siteId)
-                    extracted.category?.let { put("category", it) }
-                    extracted.description?.let { put("description", it) }
-                    extracted.inventoryNo?.let { put("inventoryNo", it) }
-                    put("documentIds", buildJsonArray { add(kotlinx.serialization.json.JsonPrimitive(job.documentId)) })
-                }
-            val assetCall =
-                deps.http.post("${deps.mcpBaseUrl}/mcp/tools/call") {
-                    header("X-Org-Id", job.orgId)
-                    contentType(ContentType.Application.Json)
-                    setBody(
-                        buildJsonObject {
-                            put("name", "create_draft_asset")
-                            put("arguments", assetArgs)
-                        }.toString(),
-                    )
-                }
-            val assetBody = json.parseToJsonElement(assetCall.bodyAsText()).jsonObject
-            val assetOk = assetBody["ok"]?.jsonPrimitive?.content == "true"
-            logMcpCall("create_draft_asset", assetCall.status.value, assetOk)
-            require(assetOk) {
-                assetBody["error"]?.toString() ?: "asset tool failed"
-            }
-            val draftAssetId = assetBody["result"]!!.jsonObject["id"]!!.jsonPrimitive.content
-
-            val mapArgs =
-                buildJsonObject {
-                    put("assetId", draftAssetId)
-                    put("title", extracted.mapTitle)
-                    put("items", json.parseToJsonElement(extracted.itemsJson))
-                }
-            val mapCall =
-                deps.http.post("${deps.mcpBaseUrl}/mcp/tools/call") {
-                    header("X-Org-Id", job.orgId)
-                    contentType(ContentType.Application.Json)
-                    setBody(
-                        buildJsonObject {
-                            put("name", "create_draft_maintenance_map")
-                            put("arguments", mapArgs)
-                        }.toString(),
-                    )
-                }
-            val mapBody = json.parseToJsonElement(mapCall.bodyAsText()).jsonObject
-            val mapOk = mapBody["ok"]?.jsonPrimitive?.content == "true"
-            logMcpCall("create_draft_maintenance_map", mapCall.status.value, mapOk)
-            require(mapOk) {
-                mapBody["error"]?.toString() ?: "map tool failed"
-            }
-            val draftMapId = mapBody["result"]!!.jsonObject["id"]!!.jsonPrimitive.content
-
-            jobs.update(jobId) {
-                it.copy(status = JobStatus.succeeded, draftAssetId = draftAssetId, draftMapId = draftMapId, error = null)
-            }
-            log.info(
-                "event=job_succeeded jobId={} draftAssetId={} draftMapId={}",
-                jobId,
-                draftAssetId,
-                draftMapId,
-            )
-        } catch (e: Exception) {
-            log.error("event=job_failed jobId={} message={}", jobId, e.message)
-            jobs.update(jobId) { it.copy(status = JobStatus.failed, error = e.message) }
-        }
-    }
-
-    private fun logMcpCall(tool: String, httpStatus: Int, ok: Boolean) {
-        val msg = "event=mcp_call tool={} httpStatus={} ok={}"
-        if (ok && httpStatus in 200..299) {
-            log.info(msg, tool, httpStatus, ok)
-        } else {
-            log.warn(msg, tool, httpStatus, ok)
-        }
     }
 }

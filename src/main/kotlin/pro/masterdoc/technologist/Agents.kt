@@ -163,15 +163,44 @@ class OpenRouterClient(
 class DocumentValidatorAgent(private val llm: LlmClient, private val mcp: McpToolClient? = null) {
     private val json = Json { ignoreUnknownKeys = true }
 
-    suspend fun validate(request: DocumentValidationRequest, orgId: String): DocumentValidationResult {
-        val response =
-            llm.complete(
-                LlmRequest(
-                    system =
-                        """Validate document ${request.documentId} for site ${request.siteId}. Return JSON only: {"status":"ok"} or {"status":"reject","explanation":"..."} or {"status":"needs_replace","explanation":"...","obsoleteDocumentIds":["..."]}.""",
-                ),
+    suspend fun validate(
+        request: DocumentValidationRequest,
+        orgId: String,
+        pdf: ByteArray = ByteArray(0),
+    ): DocumentValidationResult {
+        val tools =
+            setOf(
+                "get_document_meta",
+                "list_asset_documents",
+                "get_asset",
+                "find_documents_by_sha256",
             )
-        val result = json.parseToJsonElement(response.content).jsonObject
+        val assetHint =
+            request.assetId?.let { "Existing assetId=$it — document must match that equipment; use list_asset_documents/get_asset." }
+                ?: "No asset yet — document must be a self-contained equipment manual suitable for a new card."
+        val prompt =
+            """
+            You are the document validator for ТОиР.
+            DocumentId=${request.documentId}, siteId=${request.siteId}. $assetHint
+            Use MCP tools as needed to inspect meta, asset, and existing docs (duplicate sha256 / older revision).
+            After tools, reply with JSON ONLY (no markdown):
+            {"status":"ok"} OR
+            {"status":"reject","explanation":"...full reason..."} OR
+            {"status":"needs_replace","explanation":"...","obsoleteDocumentIds":["..."]}
+            """.trimIndent()
+        val content =
+            if (mcp == null || pdf.isEmpty()) {
+                llm.complete(LlmRequest(system = prompt, pdf = pdf.takeIf { it.isNotEmpty() })).content
+            } else {
+                runToolLoopUntilContent(
+                    llm,
+                    mcp,
+                    orgId,
+                    LlmRequest(system = prompt, pdf = pdf, tools = tools),
+                )
+            }
+        val jsonText = extractJsonObject(content)
+        val result = json.parseToJsonElement(jsonText).jsonObject
         return when (result["status"]?.jsonPrimitive?.content) {
             "ok" -> DocumentValidationResult.Ok
             "reject" -> DocumentValidationResult.Reject(result["explanation"]!!.jsonPrimitive.content)
@@ -180,14 +209,46 @@ class DocumentValidatorAgent(private val llm: LlmClient, private val mcp: McpToo
                     result["explanation"]!!.jsonPrimitive.content,
                     result["obsoleteDocumentIds"]!!.jsonArray.map { it.jsonPrimitive.content },
                 )
-            else -> throw IllegalArgumentException("Invalid validator response")
+            else -> throw IllegalArgumentException("Invalid validator response: $content")
         }
     }
 
     suspend fun confirmReplace(request: ReplaceConfirmationRequest, orgId: String) {
         val client = requireNotNull(mcp) { "Document MCP client is not configured" }
-        request.obsoleteDocumentIds.forEach { id -> client.call(orgId, "delete_document", """{"documentId":${JsonPrimitive(id)}}""") }
+        request.obsoleteDocumentIds.forEach { id ->
+            client.call(orgId, "delete_document", """{"documentId":${JsonPrimitive(id)}}""")
+        }
     }
+}
+
+private fun extractJsonObject(content: String): String {
+    val start = content.indexOf('{')
+    val end = content.lastIndexOf('}')
+    require(start >= 0 && end > start) { "Expected JSON object in: $content" }
+    return content.substring(start, end + 1)
+}
+
+/** Runs tool calls then returns the final assistant content (JSON). */
+private suspend fun runToolLoopUntilContent(
+    llm: LlmClient,
+    mcp: McpToolClient,
+    orgId: String,
+    request: LlmRequest,
+): String {
+    var current = request
+    repeat(8) {
+        val response = llm.complete(current)
+        if (response.toolCalls.isEmpty()) {
+            return response.content
+        }
+        val results = mutableListOf<String>()
+        response.toolCalls.forEach { call ->
+            require(call.name in current.tools) { "Tool ${call.name} is not permitted" }
+            results += mcp.call(orgId, call.name, call.arguments)
+        }
+        current = current.copy(toolResults = current.toolResults + results)
+    }
+    throw IllegalStateException("LLM tool loop exceeded 8 iterations")
 }
 
 private suspend fun runToolLoop(
