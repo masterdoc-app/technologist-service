@@ -18,6 +18,7 @@ services:
       DASHBOARD_BASE_URL: "${DASHBOARD_BASE_URL:-http://host.docker.internal:8092}"
       OPENROUTER_API_KEY: "${OPENROUTER_API_KEY:-}"
       OPENROUTER_MODEL: "${OPENROUTER_MODEL:-google/gemini-2.5-pro}"
+      OPENROUTER_HTTPS_PROXY: "${OPENROUTER_HTTPS_PROXY:-}"
       SMOKE_ORG_IDS: "${SMOKE_ORG_IDS:-383177088934346755}"
     healthcheck:
       test: ["CMD", "curl", "-sf", "http://127.0.0.1:8095/health"]

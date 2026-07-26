@@ -1,11 +1,13 @@
 package pro.masterdoc.technologist
 
 import io.ktor.client.HttpClient
+import io.ktor.client.engine.ProxyBuilder
 import io.ktor.client.engine.cio.CIO
 import io.ktor.client.plugins.contentnegotiation.ContentNegotiation as ClientCN
 import io.ktor.client.request.header
 import io.ktor.client.request.post
 import io.ktor.http.HttpStatusCode
+import io.ktor.http.Url
 import io.ktor.serialization.kotlinx.json.json
 import io.ktor.server.application.Application
 import io.ktor.server.application.call
@@ -39,6 +41,10 @@ private val log = LoggerFactory.getLogger("pro.masterdoc.technologist")
 
 fun main() {
     val port = System.getenv("PORT")?.toIntOrNull() ?: 8095
+    val openRouterHttpsProxy =
+        System.getenv("OPENROUTER_HTTPS_PROXY")
+            ?.takeIf { it.isNotBlank() }
+            ?: System.getenv("HTTPS_PROXY")?.takeIf { it.isNotBlank() }
     val deps =
         TechnologistDeps(
             documentBaseUrl = System.getenv("DOCUMENT_BASE_URL") ?: "http://127.0.0.1:8093",
@@ -48,10 +54,11 @@ fun main() {
             dashboardBaseUrl = System.getenv("DASHBOARD_BASE_URL") ?: "http://127.0.0.1:8092",
             openRouterApiKey = System.getenv("OPENROUTER_API_KEY").orEmpty(),
             openRouterModel = System.getenv("OPENROUTER_MODEL") ?: "google/gemini-2.5-pro",
+            openRouterHttpsProxy = openRouterHttpsProxy,
             smokeOrgIds = (System.getenv("SMOKE_ORG_IDS") ?: "383177088934346755").split(",").map { it.trim() }.filter { it.isNotEmpty() }.toSet(),
         )
     log.info(
-        "event=startup port={} documentBaseUrl={} documentMcpBaseUrl={} mcpBaseUrl={} catalogBaseUrl={} dashboardBaseUrl={} openRouterModel={} openRouterKeyConfigured={} smokeOrgIds={}",
+        "event=startup port={} documentBaseUrl={} documentMcpBaseUrl={} mcpBaseUrl={} catalogBaseUrl={} dashboardBaseUrl={} openRouterModel={} openRouterKeyConfigured={} openRouterHttpsProxy={} smokeOrgIds={}",
         port,
         deps.documentBaseUrl,
         deps.documentMcpBaseUrl,
@@ -60,10 +67,21 @@ fun main() {
         deps.dashboardBaseUrl,
         deps.openRouterModel,
         deps.openRouterApiKey.isNotBlank(),
+        deps.openRouterHttpsProxy ?: "-",
         deps.smokeOrgIds.joinToString(","),
     )
     embeddedServer(Netty, port = port, host = "0.0.0.0") { module(deps) }.start(wait = true)
 }
+
+internal fun openRouterHttpClient(proxyUrl: String?): HttpClient =
+    HttpClient(CIO) {
+        install(ClientCN) { json(Json { ignoreUnknownKeys = true }) }
+        if (!proxyUrl.isNullOrBlank()) {
+            engine {
+                proxy = ProxyBuilder.http(Url(proxyUrl))
+            }
+        }
+    }
 
 data class TechnologistDeps(
     val documentBaseUrl: String,
@@ -73,12 +91,13 @@ data class TechnologistDeps(
     val dashboardBaseUrl: String,
     val openRouterApiKey: String = "",
     val openRouterModel: String = "google/gemini-2.5-pro",
+    val openRouterHttpsProxy: String? = null,
     val smokeOrgIds: Set<String> = emptySet(),
     val http: HttpClient =
         HttpClient(CIO) {
             install(ClientCN) { json(Json { ignoreUnknownKeys = true }) }
         },
-    val llm: LlmClient = OpenRouterClient(http, openRouterApiKey, openRouterModel),
+    val llm: LlmClient = OpenRouterClient(openRouterHttpClient(openRouterHttpsProxy), openRouterApiKey, openRouterModel),
     val mcp: McpToolClient = HttpMcpToolClient(http, mcpBaseUrl),
     val documentMcp: McpToolClient = HttpMcpToolClient(http, documentMcpBaseUrl),
     val documents: DocumentClient = HttpDocumentClient(http, documentBaseUrl),
