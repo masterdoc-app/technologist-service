@@ -17,8 +17,11 @@ import io.ktor.server.application.call
 import io.ktor.server.application.install
 import io.ktor.server.engine.embeddedServer
 import io.ktor.server.netty.Netty
+import io.ktor.server.plugins.calllogging.CallLogging
 import io.ktor.server.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.server.request.header
+import io.ktor.server.request.httpMethod
+import io.ktor.server.request.path
 import io.ktor.server.request.receive
 import io.ktor.server.response.respond
 import io.ktor.server.response.respondText
@@ -36,8 +39,12 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import org.slf4j.LoggerFactory
+import org.slf4j.event.Level
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+
+private val log = LoggerFactory.getLogger("pro.masterdoc.technologist")
 
 fun main() {
     val port = System.getenv("PORT")?.toIntOrNull() ?: 8095
@@ -48,6 +55,14 @@ fun main() {
             catalogBaseUrl = System.getenv("CATALOG_BASE_URL") ?: "http://127.0.0.1:8091",
             dashboardBaseUrl = System.getenv("DASHBOARD_BASE_URL") ?: "http://127.0.0.1:8092",
         )
+    log.info(
+        "event=startup port={} documentBaseUrl={} mcpBaseUrl={} catalogBaseUrl={} dashboardBaseUrl={}",
+        port,
+        deps.documentBaseUrl,
+        deps.mcpBaseUrl,
+        deps.catalogBaseUrl,
+        deps.dashboardBaseUrl,
+    )
     embeddedServer(Netty, port = port, host = "0.0.0.0") { module(deps) }.start(wait = true)
 }
 
@@ -69,12 +84,25 @@ fun Application.module(
     scope: CoroutineScope = CoroutineScope(Dispatchers.Default),
 ) {
     install(ContentNegotiation) { json(Json { ignoreUnknownKeys = true; isLenient = true }) }
+    install(CallLogging) {
+        level = Level.INFO
+        format { call ->
+            val status = call.response.status()?.value ?: 0
+            "${call.request.httpMethod.value} ${call.request.path()} status=$status"
+        }
+    }
     install(StatusPages) {
         exception<IllegalArgumentException> { call, cause ->
+            log.warn("event=bad_request message={}", cause.message)
             call.respondText(cause.message ?: "Bad Request", status = HttpStatusCode.BadRequest)
         }
         exception<NoSuchElementException> { call, cause ->
+            log.warn("event=not_found message={}", cause.message)
             call.respondText(cause.message ?: "Not Found", status = HttpStatusCode.NotFound)
+        }
+        exception<Throwable> { call, cause ->
+            log.error("event=unhandled type={} message={}", cause.javaClass.simpleName, cause.message)
+            call.respondText("Internal Server Error", status = HttpStatusCode.InternalServerError)
         }
     }
     val runner = TechnologistRunner(deps, jobs, scope)
@@ -84,6 +112,13 @@ fun Application.module(
             val orgId = call.request.header("X-Org-Id") ?: "default-org"
             val req = call.receive<StartJobRequest>()
             val job = jobs.create(orgId, req.documentId, req.siteId ?: "default-site")
+            log.info(
+                "event=job_accepted jobId={} orgId={} documentId={} status={}",
+                job.id,
+                job.orgId,
+                job.documentId,
+                job.status,
+            )
             if (job.status == JobStatus.queued) runner.enqueue(job.id)
             call.respond(HttpStatusCode.Accepted, job)
         }
@@ -99,6 +134,13 @@ fun Application.module(
             val mapId = job.draftMapId ?: throw IllegalArgumentException("No draft map")
             deps.http.post("${deps.catalogBaseUrl}/assets/$assetId/confirm") { header("X-Org-Id", orgId) }
             deps.http.post("${deps.dashboardBaseUrl}/maintenance-maps/$mapId/confirm") { header("X-Org-Id", orgId) }
+            log.info(
+                "event=package_confirmed jobId={} orgId={} assetId={} mapId={}",
+                job.id,
+                orgId,
+                assetId,
+                mapId,
+            )
             call.respond(mapOf("status" to "confirmed", "assetId" to assetId, "mapId" to mapId))
         }
     }
@@ -289,6 +331,12 @@ class TechnologistRunner(
     suspend fun run(jobId: String) {
         val job = jobs.getById(jobId)
         jobs.update(jobId) { it.copy(status = JobStatus.running) }
+        log.info(
+            "event=job_started jobId={} orgId={} documentId={}",
+            job.id,
+            job.orgId,
+            job.documentId,
+        )
         try {
             val textResponse =
                 deps.http.get("${deps.documentBaseUrl}/documents/${job.documentId}/text") {
@@ -302,6 +350,20 @@ class TechnologistRunner(
                 } else {
                     ""
                 }
+            val textChars = text.length
+            if (textResponse.status == HttpStatusCode.OK) {
+                log.info(
+                    "event=document_text_fetch status={} textChars={}",
+                    textResponse.status.value,
+                    textChars,
+                )
+            } else {
+                log.warn(
+                    "event=document_text_fetch status={} textChars={}",
+                    textResponse.status.value,
+                    textChars,
+                )
+            }
             val extracted = deps.extractor.extract(text.ifBlank { "компрессор" }, job.siteId, job.documentId)
 
             val assetArgs =
@@ -325,7 +387,9 @@ class TechnologistRunner(
                     )
                 }
             val assetBody = json.parseToJsonElement(assetCall.bodyAsText()).jsonObject
-            require(assetBody["ok"]?.jsonPrimitive?.content == "true") {
+            val assetOk = assetBody["ok"]?.jsonPrimitive?.content == "true"
+            logMcpCall("create_draft_asset", assetCall.status.value, assetOk)
+            require(assetOk) {
                 assetBody["error"]?.toString() ?: "asset tool failed"
             }
             val draftAssetId = assetBody["result"]!!.jsonObject["id"]!!.jsonPrimitive.content
@@ -348,7 +412,9 @@ class TechnologistRunner(
                     )
                 }
             val mapBody = json.parseToJsonElement(mapCall.bodyAsText()).jsonObject
-            require(mapBody["ok"]?.jsonPrimitive?.content == "true") {
+            val mapOk = mapBody["ok"]?.jsonPrimitive?.content == "true"
+            logMcpCall("create_draft_maintenance_map", mapCall.status.value, mapOk)
+            require(mapOk) {
                 mapBody["error"]?.toString() ?: "map tool failed"
             }
             val draftMapId = mapBody["result"]!!.jsonObject["id"]!!.jsonPrimitive.content
@@ -356,8 +422,24 @@ class TechnologistRunner(
             jobs.update(jobId) {
                 it.copy(status = JobStatus.succeeded, draftAssetId = draftAssetId, draftMapId = draftMapId, error = null)
             }
+            log.info(
+                "event=job_succeeded jobId={} draftAssetId={} draftMapId={}",
+                jobId,
+                draftAssetId,
+                draftMapId,
+            )
         } catch (e: Exception) {
+            log.error("event=job_failed jobId={} message={}", jobId, e.message)
             jobs.update(jobId) { it.copy(status = JobStatus.failed, error = e.message) }
+        }
+    }
+
+    private fun logMcpCall(tool: String, httpStatus: Int, ok: Boolean) {
+        val msg = "event=mcp_call tool={} httpStatus={} ok={}"
+        if (ok && httpStatus in 200..299) {
+            log.info(msg, tool, httpStatus, ok)
+        } else {
+            log.warn(msg, tool, httpStatus, ok)
         }
     }
 }

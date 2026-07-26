@@ -12,6 +12,7 @@ dependencies {
     implementation("io.ktor:ktor-server-netty-jvm:$ktor")
     implementation("io.ktor:ktor-server-content-negotiation-jvm:$ktor")
     implementation("io.ktor:ktor-server-status-pages-jvm:$ktor")
+    implementation("io.ktor:ktor-server-call-logging-jvm:$ktor")
     implementation("io.ktor:ktor-serialization-kotlinx-json-jvm:$ktor")
     implementation("io.ktor:ktor-client-core-jvm:$ktor")
     implementation("io.ktor:ktor-client-cio-jvm:$ktor")
