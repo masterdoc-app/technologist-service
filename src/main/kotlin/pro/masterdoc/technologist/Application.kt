@@ -3,6 +3,7 @@ package pro.masterdoc.technologist
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.ProxyBuilder
 import io.ktor.client.engine.cio.CIO
+import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.plugins.contentnegotiation.ContentNegotiation as ClientCN
 import io.ktor.client.request.header
 import io.ktor.client.request.post
@@ -76,8 +77,14 @@ fun main() {
 internal fun openRouterHttpClient(proxyUrl: String?): HttpClient =
     HttpClient(CIO) {
         install(ClientCN) { json(Json { ignoreUnknownKeys = true }) }
-        if (!proxyUrl.isNullOrBlank()) {
-            engine {
+        install(HttpTimeout) {
+            requestTimeoutMillis = 300_000
+            connectTimeoutMillis = 60_000
+            socketTimeoutMillis = 300_000
+        }
+        engine {
+            requestTimeout = 300_000
+            if (!proxyUrl.isNullOrBlank()) {
                 proxy = ProxyBuilder.http(Url(proxyUrl))
             }
         }
