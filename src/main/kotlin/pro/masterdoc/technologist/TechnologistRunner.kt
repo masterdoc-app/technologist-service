@@ -38,14 +38,7 @@ class TechnologistRunner(
                 if (smoke) {
                     createSmokeMap(job)
                 } else {
-                    val pdf = deps.documents.pdf(job.orgId, job.documentId)
-                    log.info(
-                        "event=job_pdf_loaded jobId={} documentId={} pdfBytes={}",
-                        job.id,
-                        job.documentId,
-                        pdf.size,
-                    )
-                    TechnologistAgent(deps.llm, deps.mcp).createMap(job.documentId, job.siteId, job.assetId, job.orgId, pdf)
+                    TechnologistAgent(deps.llm, deps.mcp).createMap(job.documentId, job.siteId, job.assetId, job.orgId)
                 }
             jobs.update(jobId) { it.copy(status = JobStatus.succeeded, draftMapId = mapId, error = null) }
             log.info("event=job_succeeded jobId={} draftMapId={} smoke={}", jobId, mapId, smoke)

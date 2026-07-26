@@ -6,9 +6,13 @@ import io.ktor.client.engine.cio.CIO
 import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.plugins.contentnegotiation.ContentNegotiation as ClientCN
 import io.ktor.client.request.header
+import io.ktor.client.request.patch
 import io.ktor.client.request.post
+import io.ktor.client.request.setBody
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.Url
+import io.ktor.http.ContentType
+import io.ktor.http.contentType
 import io.ktor.serialization.kotlinx.json.json
 import io.ktor.server.application.Application
 import io.ktor.server.application.call
@@ -31,6 +35,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.slf4j.LoggerFactory
@@ -107,7 +112,6 @@ data class TechnologistDeps(
     val llm: LlmClient = OpenRouterClient(openRouterHttpClient(openRouterHttpsProxy), openRouterApiKey, openRouterModel),
     val mcp: McpToolClient = HttpMcpToolClient(http, mcpBaseUrl),
     val documentMcp: McpToolClient = HttpMcpToolClient(http, documentMcpBaseUrl),
-    val documents: DocumentClient = HttpDocumentClient(http, documentBaseUrl),
 )
 
 fun Application.module(
@@ -185,22 +189,35 @@ fun Application.module(
             val orgId = call.request.header("X-Org-Id") ?: "default-org"
             val req = call.receive<DocumentValidationRequest>()
             val smoke = orgId in deps.smokeOrgIds
+            val createdSkeleton = req.assetId.isNullOrBlank()
+            val assetId =
+                if (createdSkeleton) {
+                    createValidatorSkeleton(deps.mcp, orgId, req.siteId, req.documentId)
+                } else {
+                    req.assetId!!
+                }
+            if (!createdSkeleton) {
+                linkDocumentToAsset(deps.http, deps.catalogBaseUrl, orgId, assetId, req.documentId)
+            }
+            val resolvedRequest = req.copy(assetId = assetId)
             log.info(
-                "event=validator_started orgId={} documentId={} siteId={} assetId={} smoke={}",
+                "event=validator_started orgId={} documentId={} siteId={} assetId={} createdSkeleton={} smoke={}",
                 orgId,
                 req.documentId,
                 req.siteId,
-                req.assetId,
+                assetId,
+                createdSkeleton,
                 smoke,
             )
             val result =
                 if (smoke) {
                     DocumentValidationResult.Ok
                 } else {
-                    val pdf = deps.documents.pdf(orgId, req.documentId)
-                    log.info("event=validator_pdf_loaded orgId={} documentId={} pdfBytes={}", orgId, req.documentId, pdf.size)
-                    validator.validate(req, orgId, pdf)
+                    validator.validate(resolvedRequest, orgId)
                 }
+            if (result is DocumentValidationResult.Reject && createdSkeleton) {
+                rejectSkeleton(deps.http, deps.catalogBaseUrl, orgId, assetId)
+            }
             when (result) {
                 DocumentValidationResult.Ok ->
                     log.info("event=validator_ok orgId={} documentId={} smoke={}", orgId, req.documentId, smoke)
@@ -222,13 +239,14 @@ fun Application.module(
             }
             call.respond(
                 when (result) {
-                    DocumentValidationResult.Ok -> mapOf("status" to "ok")
-                    is DocumentValidationResult.Reject -> mapOf("status" to "reject", "explanation" to result.explanation)
+                    DocumentValidationResult.Ok -> mapOf("status" to "ok", "draftAssetId" to assetId)
+                    is DocumentValidationResult.Reject -> mapOf("status" to "reject", "explanation" to result.explanation, "draftAssetId" to assetId)
                     is DocumentValidationResult.NeedsReplace ->
                         mapOf(
                             "status" to "needs_replace",
                             "explanation" to result.explanation,
                             "obsoleteDocumentIds" to result.obsoleteDocumentIds,
+                            "draftAssetId" to assetId,
                         )
                 },
             )
@@ -251,10 +269,11 @@ fun Application.module(
             val req = call.receive<EquipmentCardRequest>()
             val smoke = orgId in deps.smokeOrgIds
             log.info(
-                "event=equipment_card_started orgId={} documentId={} siteId={} smoke={}",
+                "event=equipment_card_started orgId={} documentId={} siteId={} assetId={} smoke={}",
                 orgId,
                 req.documentId,
                 req.siteId,
+                req.assetId,
                 smoke,
             )
             val result =
@@ -263,9 +282,7 @@ fun Application.module(
                     val asset = Json { ignoreUnknownKeys = true }.parseToJsonElement(raw).jsonObject.let { it["result"]?.jsonObject ?: it }
                     EquipmentCardResult(asset["id"]!!.jsonPrimitive.content, asset)
                 } else {
-                    val pdf = deps.documents.pdf(orgId, req.documentId)
-                    log.info("event=equipment_card_pdf_loaded orgId={} documentId={} pdfBytes={}", orgId, req.documentId, pdf.size)
-                    card.create(req, orgId, pdf)
+                    card.create(req, orgId)
                 }
             log.info(
                 "event=equipment_card_ok orgId={} documentId={} draftAssetId={} smoke={}",
@@ -277,6 +294,29 @@ fun Application.module(
             call.respond(result)
         }
     }
+}
+
+private suspend fun createValidatorSkeleton(mcp: McpToolClient, orgId: String, siteId: String, documentId: String): String {
+    val raw =
+        mcp.call(
+            orgId,
+            "create_draft_asset",
+            """{"name":"Черновик документа","siteId":${JsonPrimitive(siteId)},"documentIds":[${JsonPrimitive(documentId)}]}""",
+        )
+    val asset = Json { ignoreUnknownKeys = true }.parseToJsonElement(raw).jsonObject.let { it["result"]?.jsonObject ?: it }
+    return asset["id"]?.jsonPrimitive?.content ?: error("Skeleton asset creation returned no id")
+}
+
+private suspend fun linkDocumentToAsset(http: HttpClient, catalogBaseUrl: String, orgId: String, assetId: String, documentId: String) {
+    http.patch("$catalogBaseUrl/assets/$assetId") {
+        header("X-Org-Id", orgId)
+        contentType(ContentType.Application.Json)
+        setBody("""{"documentIds":[${JsonPrimitive(documentId)}]}""")
+    }
+}
+
+private suspend fun rejectSkeleton(http: HttpClient, catalogBaseUrl: String, orgId: String, assetId: String) {
+    http.post("$catalogBaseUrl/assets/$assetId/reject") { header("X-Org-Id", orgId) }
 }
 
 @Serializable

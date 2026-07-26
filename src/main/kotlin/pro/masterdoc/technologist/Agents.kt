@@ -1,15 +1,12 @@
 package pro.masterdoc.technologist
 
 import io.ktor.client.HttpClient
-import io.ktor.client.request.get
 import io.ktor.client.request.header
 import io.ktor.client.request.post
 import io.ktor.client.request.setBody
-import io.ktor.client.statement.bodyAsBytes
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
 import io.ktor.http.contentType
-import java.util.Base64
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
@@ -46,19 +43,10 @@ sealed class DocumentValidationResult {
 data class ReplaceConfirmationRequest(val documentId: String, val obsoleteDocumentIds: List<String>)
 
 @Serializable
-data class EquipmentCardRequest(val documentId: String, val siteId: String)
+data class EquipmentCardRequest(val documentId: String, val siteId: String, val assetId: String)
 
 @Serializable
 data class EquipmentCardResult(val draftAssetId: String, val asset: JsonObject)
-
-interface DocumentClient {
-    suspend fun pdf(orgId: String, documentId: String): ByteArray
-}
-
-class HttpDocumentClient(private val http: HttpClient, private val baseUrl: String) : DocumentClient {
-    override suspend fun pdf(orgId: String, documentId: String): ByteArray =
-        http.get("$baseUrl/documents/$documentId/content") { header("X-Org-Id", orgId) }.bodyAsBytes()
-}
 
 interface McpToolClient {
     suspend fun call(orgId: String, tool: String, argumentsJson: String): String
@@ -93,8 +81,6 @@ class HttpMcpToolClient(private val http: HttpClient, private val baseUrl: Strin
 data class LlmToolCall(val name: String, val arguments: String, val id: String = name)
 data class LlmRequest(
     val system: String,
-    val pdf: ByteArray? = null,
-    val filename: String = "document.pdf",
     val tools: Set<String> = emptySet(),
     val toolResults: List<String> = emptyList(),
 )
@@ -114,43 +100,23 @@ class OpenRouterClient(
     override suspend fun complete(request: LlmRequest): LlmResponse {
         require(apiKey.isNotBlank()) { "OPENROUTER_API_KEY is not configured" }
         log.info(
-            "event=openrouter_request model={} pdfBytes={} tools={} priorToolResults={}",
+            "event=openrouter_request model={} tools={} priorToolResults={}",
             model,
-            request.pdf?.size ?: 0,
             request.tools.joinToString(","),
             request.toolResults.size,
         )
-        val content =
-            request.pdf?.let { pdf ->
-                buildJsonArray {
-                    add(buildJsonObject { put("type", "text"); put("text", request.system) })
-                    add(
-                        buildJsonObject {
-                            put("type", "file")
-                            put(
-                                "file",
-                                buildJsonObject {
-                                    put("file_data", "data:application/pdf;base64,${Base64.getEncoder().encodeToString(pdf)}")
-                                    put("filename", request.filename)
-                                },
-                            )
-                        },
-                    )
-                }
-            } ?: JsonPrimitive(request.system)
         val body =
             buildJsonObject {
                 put("model", model)
                 put(
                     "messages",
                     buildJsonArray {
-                        add(buildJsonObject { put("role", "user"); put("content", content) })
+                        add(buildJsonObject { put("role", "user"); put("content", request.system) })
                         request.toolResults.forEach { result ->
                             add(buildJsonObject { put("role", "user"); put("content", "MCP tool result: $result. Continue with the task.") })
                         }
                     },
                 )
-                put("plugins", buildJsonArray { add(buildJsonObject { put("id", "file-parser"); put("pdf", buildJsonObject { put("engine", "native") }) }) })
                 put(
                     "tools",
                     buildJsonArray {
@@ -210,10 +176,12 @@ private fun messageContentText(content: JsonElement?): String =
 private fun toolDescription(name: String): String =
     when (name) {
         "get_document_meta", "get_document" -> "Read metadata for a document by documentId."
+        "get_document_text" -> "Read extracted text for a document by documentId; use offset and limit for chunks."
         "list_asset_documents" -> "List documents attached to an asset by assetId."
         "get_asset" -> "Read an asset card by assetId."
         "find_documents_by_sha256" -> "Find documents in the org by sha256 hex digest."
         "create_draft_asset" -> "Create a draft equipment asset (name, siteId, documentIds required)."
+        "update_draft_asset" -> "Update an existing draft equipment asset by assetId."
         "create_draft_maintenance_map" -> "Create a draft PPR maintenance map for an existing assetId."
         "delete_document" -> "Delete a document by documentId."
         else -> "Call $name using its MCP arguments."
@@ -223,6 +191,11 @@ private fun toolParameters(name: String): JsonObject =
     when (name) {
         "get_document_meta", "get_document", "delete_document" ->
             objectParams(required = listOf("documentId"), props = mapOf("documentId" to "string"))
+        "get_document_text" ->
+            objectParams(
+                required = listOf("documentId"),
+                props = mapOf("documentId" to "string", "offset" to "integer", "limit" to "integer"),
+            )
         "list_asset_documents", "get_asset" ->
             objectParams(required = listOf("assetId"), props = mapOf("assetId" to "string"))
         "find_documents_by_sha256" ->
@@ -231,6 +204,18 @@ private fun toolParameters(name: String): JsonObject =
             objectParams(
                 required = listOf("name", "siteId", "documentIds"),
                 props = mapOf("name" to "string", "siteId" to "string", "documentIds" to "array"),
+            )
+        "update_draft_asset" ->
+            objectParams(
+                required = listOf("assetId"),
+                props = mapOf(
+                    "assetId" to "string",
+                    "name" to "string",
+                    "inventoryNo" to "string",
+                    "category" to "string",
+                    "description" to "string",
+                    "documentIds" to "array",
+                ),
             )
         "create_draft_maintenance_map" ->
             objectParams(
@@ -260,14 +245,11 @@ class DocumentValidatorAgent(private val llm: LlmClient, private val mcp: McpToo
     suspend fun validate(
         request: DocumentValidationRequest,
         orgId: String,
-        pdf: ByteArray = ByteArray(0),
     ): DocumentValidationResult {
-        if (pdf.isNotEmpty() && pdf.size < 256) {
-            return DocumentValidationResult.Reject("PDF is empty or corrupt (${pdf.size} bytes).")
-        }
         val tools =
             setOf(
                 "get_document_meta",
+                "get_document_text",
                 "list_asset_documents",
                 "get_asset",
                 "find_documents_by_sha256",
@@ -293,14 +275,14 @@ class DocumentValidatorAgent(private val llm: LlmClient, private val mcp: McpToo
             {"status":"needs_replace","explanation":"...","obsoleteDocumentIds":["..."]}
             """.trimIndent()
         var content =
-            if (mcp == null || pdf.isEmpty()) {
-                llm.complete(LlmRequest(system = prompt, pdf = pdf.takeIf { it.isNotEmpty() })).content
+            if (mcp == null) {
+                llm.complete(LlmRequest(system = prompt)).content
             } else {
                 runToolLoopUntilContent(
                     llm,
                     mcp,
                     orgId,
-                    LlmRequest(system = prompt, pdf = pdf, tools = tools),
+                    LlmRequest(system = prompt, tools = tools),
                     agent = "validator",
                     knownArgs = known,
                 )
@@ -313,12 +295,11 @@ class DocumentValidatorAgent(private val llm: LlmClient, private val mcp: McpToo
                         system =
                             """
                             Previous reply was invalid ("$content").
-                            DocumentId=${request.documentId}. Decide from the PDF already provided.
+                            DocumentId=${request.documentId}. Decide from the tool results already provided.
                             Reply with JSON ONLY (no tools, no markdown):
                             {"status":"ok"} OR {"status":"reject","explanation":"..."} OR
                             {"status":"needs_replace","explanation":"...","obsoleteDocumentIds":["..."]}
                             """.trimIndent(),
-                        pdf = pdf.takeIf { it.isNotEmpty() },
                     ),
                 ).content
         }
@@ -448,7 +429,7 @@ internal fun enrichToolArguments(
     }
 
     when (tool) {
-        "get_document_meta", "get_document", "delete_document" -> putIfBlank("documentId")
+        "get_document_meta", "get_document", "get_document_text", "delete_document" -> putIfBlank("documentId")
         "list_asset_documents", "get_asset" -> putIfBlank("assetId")
         "create_draft_asset" -> {
             putIfBlank("siteId")
@@ -459,6 +440,7 @@ internal fun enrichToolArguments(
             }
         }
         "create_draft_maintenance_map" -> putIfBlank("assetId")
+        "update_draft_asset" -> putIfBlank("assetId")
     }
     return JsonObject(parsed).toString()
 }
@@ -466,21 +448,21 @@ internal fun enrichToolArguments(
 class EquipmentCardAgent(private val llm: LlmClient, private val mcp: McpToolClient) {
     private val json = Json { ignoreUnknownKeys = true }
 
-    suspend fun create(request: EquipmentCardRequest, orgId: String, pdf: ByteArray): EquipmentCardResult {
+    suspend fun create(request: EquipmentCardRequest, orgId: String): EquipmentCardResult {
         val calls =
             runToolLoop(
                 llm,
                 mcp,
                 orgId,
                 LlmRequest(
-                    "Read this equipment PDF and create exactly one draft asset for site ${request.siteId}, attaching document ${request.documentId}.",
-                    pdf,
-                    tools = setOf("create_draft_asset"),
+                    "Read equipment documents for draft asset ${request.assetId} and enrich that existing asset. Do not create an asset.",
+                    tools = setOf("get_document_text", "list_asset_documents", "update_draft_asset"),
                 ),
                 agent = "equipment_card",
-                knownArgs = mapOf("documentId" to request.documentId, "siteId" to request.siteId),
+                knownArgs = mapOf("documentId" to request.documentId, "siteId" to request.siteId, "assetId" to request.assetId),
             )
-        val result = calls.singleOrNull()?.second ?: throw IllegalStateException("LLM did not create a draft asset")
+        val result = calls.lastOrNull { it.first.name == "update_draft_asset" }?.second
+            ?: throw IllegalStateException("LLM did not update the draft asset")
         val asset = json.parseToJsonElement(result).jsonObject.let { it["result"]?.jsonObject ?: it }
         return EquipmentCardResult(asset["id"]!!.jsonPrimitive.content, asset)
     }
@@ -489,16 +471,15 @@ class EquipmentCardAgent(private val llm: LlmClient, private val mcp: McpToolCli
 class TechnologistAgent(private val llm: LlmClient, private val mcp: McpToolClient) {
     private val json = Json { ignoreUnknownKeys = true }
 
-    suspend fun createMap(documentId: String, siteId: String, assetId: String, orgId: String, pdf: ByteArray): String {
+    suspend fun createMap(documentId: String, siteId: String, assetId: String, orgId: String): String {
         val calls =
             runToolLoop(
                 llm,
                 mcp,
                 orgId,
                 LlmRequest(
-                    "Read this PDF and create a PPR maintenance map for existing asset $assetId at site $siteId. Do not create an asset.",
-                    pdf,
-                    tools = setOf("create_draft_maintenance_map", "get_document_meta"),
+                    "Read document text for existing asset $assetId and create a PPR maintenance map at site $siteId. Do not create an asset.",
+                    tools = setOf("get_document_text", "list_asset_documents", "create_draft_maintenance_map"),
                 ),
                 agent = "technologist",
                 knownArgs = mapOf("documentId" to documentId, "siteId" to siteId, "assetId" to assetId),

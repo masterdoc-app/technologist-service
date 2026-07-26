@@ -1,11 +1,21 @@
 package pro.masterdoc.technologist
 
+import io.ktor.client.HttpClient
+import io.ktor.client.engine.mock.MockEngine
+import io.ktor.client.engine.mock.respond
+import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
+import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpStatusCode
+import io.ktor.http.content.TextContent
+import io.ktor.http.headersOf
+import io.ktor.serialization.kotlinx.json.json
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -30,18 +40,19 @@ class AgentsTest {
     }
 
     @Test
-    fun equipmentCardCallsDraftAssetTool() = runBlocking {
+    fun equipmentCardUpdatesProvidedDraftAsset() = runBlocking {
         val tools = RecordingTools("""{"id":"asset-1","name":"Pump"}""")
         val agent =
             EquipmentCardAgent(
-                FakeLlm(toolCalls = listOf(LlmToolCall("create_draft_asset", """{"name":"Pump","siteId":"site-1","documentIds":["doc-1"]}"""))),
+                FakeLlm(toolCalls = listOf(LlmToolCall("update_draft_asset", """{"name":"Pump"}"""))),
                 tools,
             )
 
-        val result = agent.create(EquipmentCardRequest("doc-1", "site-1"), "org-1", byteArrayOf(1, 2))
+        val result = agent.create(EquipmentCardRequest("doc-1", "site-1", "asset-1"), "org-1")
 
         assertEquals("asset-1", result.draftAssetId)
-        assertEquals(listOf("create_draft_asset"), tools.calls)
+        assertEquals(listOf("update_draft_asset"), tools.calls)
+        assertTrue(tools.arguments.single().contains("\"assetId\":\"asset-1\""))
     }
 
     @Test
@@ -53,7 +64,7 @@ class AgentsTest {
                 tools,
             )
 
-        val mapId = agent.createMap("doc-1", "site-1", "asset-1", "org-1", byteArrayOf(1))
+        val mapId = agent.createMap("doc-1", "site-1", "asset-1", "org-1")
 
         assertEquals("map-1", mapId)
         assertEquals(listOf("create_draft_maintenance_map"), tools.calls)
@@ -76,7 +87,6 @@ class AgentsTest {
                     smokeOrgIds = setOf("smoke"),
                     llm = llm,
                     mcp = tools,
-                    documents = FakeDocuments(),
                 ),
                 JobStore(),
                 kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Unconfined),
@@ -108,17 +118,6 @@ class AgentsTest {
     }
 
     @Test
-    fun validatorRejectsTinyPdfWithoutLlm() = runBlocking {
-        val llm = FakeLlm("""{"status":"ok"}""", failOnCall = true)
-        val agent = DocumentValidatorAgent(llm, RecordingTools("""{"ok":true}"""))
-
-        val result = agent.validate(DocumentValidationRequest("doc-1", "site-1"), "org-1", ByteArray(45))
-
-        assertTrue(result is DocumentValidationResult.Reject)
-        assertEquals(0, llm.calls)
-    }
-
-    @Test
     fun validatorRetriesWhenFirstContentIsNull() = runBlocking {
         val llm =
             SequencingLlm(
@@ -147,11 +146,54 @@ class AgentsTest {
             )
         val agent = DocumentValidatorAgent(llm, tools)
 
-        val result = agent.validate(DocumentValidationRequest("doc-1", "site-1"), "org-1", ByteArray(512) { 1 })
+        val result = agent.validate(DocumentValidationRequest("doc-1", "site-1", "asset-1"), "org-1")
 
         assertEquals(DocumentValidationResult.Ok, result)
         assertEquals(listOf("get_document_meta"), tools.calls)
         assertTrue(tools.arguments.single().contains("\"documentId\":\"doc-1\""))
+    }
+
+    @Test
+    fun validatorPermitsDocumentTextToolAndInjectsKnownIds() = runBlocking {
+        val tools = RecordingTools("""{"ok":true,"result":{"text":"manual"}}""")
+        val llm =
+            SequencingLlm(
+                listOf(
+                    LlmResponse("", listOf(LlmToolCall("get_document_text", "{}"))),
+                    LlmResponse("""{"status":"ok"}"""),
+                ),
+            )
+
+        val result = DocumentValidatorAgent(llm, tools).validate(DocumentValidationRequest("doc-1", "site-1", "asset-1"), "org-1")
+
+        assertEquals(DocumentValidationResult.Ok, result)
+        assertEquals(listOf("get_document_text"), tools.calls)
+        assertTrue(tools.arguments.single().contains("\"documentId\":\"doc-1\""))
+    }
+
+    @Test
+    fun openRouterPayloadContainsTextAndNeverFileData() = runBlocking {
+        var payload = ""
+        val http =
+            HttpClient(
+                MockEngine { request ->
+                    payload = (request.body as TextContent).text
+                    respond(
+                        """{"choices":[{"message":{"content":"{\"status\":\"ok\"}"}}]}""",
+                        HttpStatusCode.OK,
+                        headersOf(HttpHeaders.ContentType, "application/json"),
+                    )
+                },
+            ) {
+                install(ContentNegotiation) { json(Json { ignoreUnknownKeys = true }) }
+            }
+
+        OpenRouterClient(http, "key", "model").complete(LlmRequest(system = "inspect document", tools = setOf("get_document_text")))
+
+        assertTrue(payload.contains("\"content\":\"inspect document\""))
+        assertFalse(payload.contains("file_data"))
+        assertFalse(payload.contains("file-parser"))
+        assertFalse(payload.contains("\"type\":\"file\""))
     }
 }
 
@@ -170,7 +212,9 @@ private class FakeLlm(
 
 private class SequencingLlm(private val responses: List<LlmResponse>) : LlmClient {
     var calls = 0
+    val requests = mutableListOf<LlmRequest>()
     override suspend fun complete(request: LlmRequest): LlmResponse {
+        requests += request
         val index = calls.coerceAtMost(responses.lastIndex)
         calls++
         return responses[index]
@@ -185,8 +229,4 @@ private class RecordingTools(private val result: String) : McpToolClient {
         arguments += argumentsJson
         return result
     }
-}
-
-private class FakeDocuments : DocumentClient {
-    override suspend fun pdf(orgId: String, documentId: String) = byteArrayOf(1, 2, 3)
 }
