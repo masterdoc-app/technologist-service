@@ -42,7 +42,7 @@ fun main() {
     val deps =
         TechnologistDeps(
             documentBaseUrl = System.getenv("DOCUMENT_BASE_URL") ?: "http://127.0.0.1:8093",
-            documentMcpBaseUrl = System.getenv("DOCUMENT_MCP_BASE_URL") ?: "http://127.0.0.1:8096",
+            documentMcpBaseUrl = System.getenv("DOCUMENT_MCP_BASE_URL") ?: "http://127.0.0.1:8097",
             mcpBaseUrl = System.getenv("MCP_BASE_URL") ?: "http://127.0.0.1:8094",
             catalogBaseUrl = System.getenv("CATALOG_BASE_URL") ?: "http://127.0.0.1:8091",
             dashboardBaseUrl = System.getenv("DASHBOARD_BASE_URL") ?: "http://127.0.0.1:8092",

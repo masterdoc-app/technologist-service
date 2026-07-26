@@ -70,7 +70,7 @@ jobs:
           printf '%s\n' \
             'TECHNOLOGIST_SERVICE_PORT=8095' \
             'DOCUMENT_BASE_URL=http://host.docker.internal:8093' \
-            'DOCUMENT_MCP_BASE_URL=http://host.docker.internal:8096' \
+            'DOCUMENT_MCP_BASE_URL=http://host.docker.internal:8097' \
             'MCP_BASE_URL=http://host.docker.internal:8094' \
             'CATALOG_BASE_URL=http://host.docker.internal:8091' \
             'DASHBOARD_BASE_URL=http://host.docker.internal:8092' \
