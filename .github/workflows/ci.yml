@@ -115,8 +115,14 @@ jobs:
           chmod 600 ${REMOTE_ENV}
           ln -sfn ${REMOTE_ENV} ${REMOTE_PATH}/deploy/.env
           gunzip -c /tmp/${IMAGE_NAME}.tar.gz | docker load
+          docker tag ${IMAGE_NAME}:${{ github.sha }} ${IMAGE_NAME}:latest
           cd ${REMOTE_PATH}/deploy
           export SERVICE_IMAGE=${IMAGE_NAME}:${{ github.sha }}
+          # Persist pin so local recreate does not fall back to stale :latest
+          grep -v '^SERVICE_IMAGE=' .env > /tmp/tech.env.pin
+          printf 'SERVICE_IMAGE=%s\n' "${IMAGE_NAME}:${{ github.sha }}" >> /tmp/tech.env.pin
+          install -m 600 /tmp/tech.env.pin .env
+          install -m 600 /tmp/tech.env.pin ${REMOTE_ENV}
           docker compose --env-file .env up -d --no-build --wait --force-recreate
           curl -sf ${HEALTH_URL}
           EOF

@@ -449,18 +449,43 @@ class EquipmentCardAgent(private val llm: LlmClient, private val mcp: McpToolCli
     private val json = Json { ignoreUnknownKeys = true }
 
     suspend fun create(request: EquipmentCardRequest, orgId: String): EquipmentCardResult {
-        val calls =
+        val known = mapOf("documentId" to request.documentId, "siteId" to request.siteId, "assetId" to request.assetId)
+        val tools = setOf("get_document_text", "list_asset_documents", "update_draft_asset")
+        val prompt =
+            """
+            You enrich an EXISTING draft asset. assetId=${request.assetId}, siteId=${request.siteId}, documentId=${request.documentId}.
+            1) Call get_document_text for documentId=${request.documentId} (and list_asset_documents if needed).
+            2) You MUST call update_draft_asset with assetId=${request.assetId} and fields name, category, description from the manual.
+            Do NOT create a new asset. Do NOT answer with plain text only — use the update_draft_asset tool.
+            """.trimIndent()
+        var calls =
             runToolLoop(
                 llm,
                 mcp,
                 orgId,
-                LlmRequest(
-                    "Read equipment documents for draft asset ${request.assetId} and enrich that existing asset. Do not create an asset.",
-                    tools = setOf("get_document_text", "list_asset_documents", "update_draft_asset"),
-                ),
+                LlmRequest(prompt, tools = tools),
                 agent = "equipment_card",
-                knownArgs = mapOf("documentId" to request.documentId, "siteId" to request.siteId, "assetId" to request.assetId),
+                knownArgs = known,
             )
+        if (calls.none { it.first.name == "update_draft_asset" }) {
+            log.warn("event=equipment_card_retry_missing_update orgId={} assetId={}", orgId, request.assetId)
+            calls = calls +
+                runToolLoop(
+                    llm,
+                    mcp,
+                    orgId,
+                    LlmRequest(
+                        """
+                        Previous turn failed: you did not call update_draft_asset.
+                        Call ONLY update_draft_asset now with assetId=${request.assetId}, siteId=${request.siteId},
+                        a concrete equipment name, category, and short description based on document ${request.documentId}.
+                        """.trimIndent(),
+                        tools = setOf("update_draft_asset"),
+                    ),
+                    agent = "equipment_card_retry",
+                    knownArgs = known,
+                )
+        }
         val result = calls.lastOrNull { it.first.name == "update_draft_asset" }?.second
             ?: throw IllegalStateException("LLM did not update the draft asset")
         val asset = json.parseToJsonElement(result).jsonObject.let { it["result"]?.jsonObject ?: it }
@@ -472,18 +497,42 @@ class TechnologistAgent(private val llm: LlmClient, private val mcp: McpToolClie
     private val json = Json { ignoreUnknownKeys = true }
 
     suspend fun createMap(documentId: String, siteId: String, assetId: String, orgId: String): String {
-        val calls =
+        val known = mapOf("documentId" to documentId, "siteId" to siteId, "assetId" to assetId)
+        val tools = setOf("get_document_text", "list_asset_documents", "create_draft_maintenance_map")
+        val prompt =
+            """
+            Create a PPR maintenance map for existing asset $assetId at site $siteId using document $documentId.
+            1) Call get_document_text for the document.
+            2) You MUST call create_draft_maintenance_map with assetId=$assetId, title, and items[] (title, kind, interval, criticality).
+            Do not create an asset. Do not answer with plain text only — use create_draft_maintenance_map.
+            """.trimIndent()
+        var calls =
             runToolLoop(
                 llm,
                 mcp,
                 orgId,
-                LlmRequest(
-                    "Read document text for existing asset $assetId and create a PPR maintenance map at site $siteId. Do not create an asset.",
-                    tools = setOf("get_document_text", "list_asset_documents", "create_draft_maintenance_map"),
-                ),
+                LlmRequest(prompt, tools = tools),
                 agent = "technologist",
-                knownArgs = mapOf("documentId" to documentId, "siteId" to siteId, "assetId" to assetId),
+                knownArgs = known,
             )
+        if (calls.none { it.first.name == "create_draft_maintenance_map" }) {
+            log.warn("event=technologist_retry_missing_map orgId={} assetId={}", orgId, assetId)
+            calls = calls +
+                runToolLoop(
+                    llm,
+                    mcp,
+                    orgId,
+                    LlmRequest(
+                        """
+                        Previous turn failed: you did not call create_draft_maintenance_map.
+                        Call ONLY create_draft_maintenance_map for assetId=$assetId with at least 3 maintenance items.
+                        """.trimIndent(),
+                        tools = setOf("create_draft_maintenance_map"),
+                    ),
+                    agent = "technologist_retry",
+                    knownArgs = known,
+                )
+        }
         val result = calls.lastOrNull { it.first.name == "create_draft_maintenance_map" }?.second
             ?: throw IllegalStateException("LLM did not create a draft maintenance map")
         val map = json.parseToJsonElement(result).jsonObject.let { it["result"]?.jsonObject ?: it }
