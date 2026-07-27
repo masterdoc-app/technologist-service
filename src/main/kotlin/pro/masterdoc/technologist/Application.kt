@@ -239,14 +239,20 @@ fun Application.module(
             }
             call.respond(
                 when (result) {
-                    DocumentValidationResult.Ok -> mapOf("status" to "ok", "draftAssetId" to assetId)
-                    is DocumentValidationResult.Reject -> mapOf("status" to "reject", "explanation" to result.explanation, "draftAssetId" to assetId)
+                    DocumentValidationResult.Ok ->
+                        DocumentValidatorResponse(status = "ok", draftAssetId = assetId)
+                    is DocumentValidationResult.Reject ->
+                        DocumentValidatorResponse(
+                            status = "reject",
+                            explanation = result.explanation,
+                            draftAssetId = assetId,
+                        )
                     is DocumentValidationResult.NeedsReplace ->
-                        mapOf(
-                            "status" to "needs_replace",
-                            "explanation" to result.explanation,
-                            "obsoleteDocumentIds" to result.obsoleteDocumentIds,
-                            "draftAssetId" to assetId,
+                        DocumentValidatorResponse(
+                            status = "needs_replace",
+                            explanation = result.explanation,
+                            obsoleteDocumentIds = result.obsoleteDocumentIds,
+                            draftAssetId = assetId,
                         )
                 },
             )
@@ -318,6 +324,14 @@ private suspend fun linkDocumentToAsset(http: HttpClient, catalogBaseUrl: String
 private suspend fun rejectSkeleton(http: HttpClient, catalogBaseUrl: String, orgId: String, assetId: String) {
     http.post("$catalogBaseUrl/assets/$assetId/reject") { header("X-Org-Id", orgId) }
 }
+
+@Serializable
+data class DocumentValidatorResponse(
+    val status: String,
+    val draftAssetId: String? = null,
+    val explanation: String? = null,
+    val obsoleteDocumentIds: List<String> = emptyList(),
+)
 
 @Serializable
 data class StartJobRequest(val documentId: String, val siteId: String, val assetId: String)

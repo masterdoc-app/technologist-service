@@ -268,7 +268,10 @@ class DocumentValidatorAgent(private val llm: LlmClient, private val mcp: McpToo
             You are the document validator for ТОиР.
             DocumentId=${request.documentId}, siteId=${request.siteId}. $assetHint
             When calling get_document_meta always pass {"documentId":"${request.documentId}"}.
-            Use MCP tools as needed to inspect meta, asset, and existing docs (duplicate sha256 / older revision).
+            You MUST call get_document_text at least once (chunked) before deciding — do not decide from meta/sha alone.
+            Use list_asset_documents / get_asset / find_documents_by_sha256 as needed.
+            needs_replace ONLY if this upload supersedes older revision(s) already attached to the same assetId.
+            Unattached org-wide duplicates with the same sha256 are NOT needs_replace — reply ok for a new equipment draft.
             After tools, reply with JSON ONLY (no markdown, no null):
             {"status":"ok"} OR
             {"status":"reject","explanation":"...full reason..."} OR
