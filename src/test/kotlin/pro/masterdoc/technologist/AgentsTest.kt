@@ -81,6 +81,27 @@ class AgentsTest {
     }
 
     @Test
+    fun equipmentCardPromptNamesEquipmentNotDocumentTitle() = runBlocking {
+        val tools = RecordingTools("""{"id":"asset-1","name":"Балочный ЖБ мост"}""")
+        val llm =
+            SequencingLlm(
+                listOf(
+                    LlmResponse(
+                        "",
+                        listOf(LlmToolCall("update_draft_asset", """{"name":"Балочный ЖБ мост","description":"опис"}""")),
+                    ),
+                ),
+            )
+
+        EquipmentCardAgent(llm, tools).create(EquipmentCardRequest("doc-1", "site-1", "asset-1"), "org-1")
+
+        val prompt = llm.requests.first().system
+        assertTrue(prompt.contains("name") && prompt.contains("equipment described"))
+        assertTrue(prompt.contains("NOT the document/manual title"))
+        assertTrue(prompt.contains("description") && prompt.contains("about that equipment"))
+    }
+
+    @Test
     fun technologistCreatesMapForProvidedAssetOnly() = runBlocking {
         val tools = RecordingTools("""{"id":"map-1"}""")
         val agent =
