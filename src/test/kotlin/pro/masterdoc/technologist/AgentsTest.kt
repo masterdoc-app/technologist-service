@@ -51,8 +51,8 @@ class AgentsTest {
         val result = agent.create(EquipmentCardRequest("doc-1", "site-1", "asset-1"), "org-1")
 
         assertEquals("asset-1", result.draftAssetId)
-        assertEquals(listOf("update_draft_asset"), tools.calls)
-        assertTrue(tools.arguments.single().contains("\"assetId\":\"asset-1\""))
+        assertEquals(listOf("get_document_text", "update_draft_asset"), tools.calls)
+        assertTrue(tools.arguments.last().contains("\"assetId\":\"asset-1\""))
     }
 
     @Test
@@ -67,9 +67,9 @@ class AgentsTest {
         val mapId = agent.createMap("doc-1", "site-1", "asset-1", "org-1")
 
         assertEquals("map-1", mapId)
-        assertEquals(listOf("create_draft_maintenance_map"), tools.calls)
-        assertFalse(tools.arguments.single().contains("create_draft_asset"))
-        assertTrue(tools.arguments.single().contains("\"assetId\":\"asset-1\""))
+        assertEquals(listOf("get_document_text", "create_draft_maintenance_map"), tools.calls)
+        assertFalse(tools.arguments.last().contains("create_draft_asset"))
+        assertTrue(tools.arguments.last().contains("\"assetId\":\"asset-1\""))
     }
 
     @Test
@@ -149,8 +149,8 @@ class AgentsTest {
         val result = agent.validate(DocumentValidationRequest("doc-1", "site-1", "asset-1"), "org-1")
 
         assertEquals(DocumentValidationResult.Ok, result)
-        assertEquals(listOf("get_document_meta"), tools.calls)
-        assertTrue(tools.arguments.single().contains("\"documentId\":\"doc-1\""))
+        assertEquals(listOf("get_document_text", "get_document_meta"), tools.calls)
+        assertTrue(tools.arguments.any { it.contains("\"documentId\":\"doc-1\"") })
     }
 
     @Test
@@ -167,8 +167,8 @@ class AgentsTest {
         val result = DocumentValidatorAgent(llm, tools).validate(DocumentValidationRequest("doc-1", "site-1", "asset-1"), "org-1")
 
         assertEquals(DocumentValidationResult.Ok, result)
-        assertEquals(listOf("get_document_text"), tools.calls)
-        assertTrue(tools.arguments.single().contains("\"documentId\":\"doc-1\""))
+        assertEquals(listOf("get_document_text", "get_document_text"), tools.calls)
+        assertTrue(tools.arguments.all { it.contains("\"documentId\":\"doc-1\"") })
     }
 
     @Test

@@ -267,9 +267,9 @@ class DocumentValidatorAgent(private val llm: LlmClient, private val mcp: McpToo
             """
             You are the document validator for ТОиР.
             DocumentId=${request.documentId}, siteId=${request.siteId}. $assetHint
-            When calling get_document_meta always pass {"documentId":"${request.documentId}"}.
-            You MUST call get_document_text at least once (chunked) before deciding — do not decide from meta/sha alone.
-            Use list_asset_documents / get_asset / find_documents_by_sha256 as needed.
+            A first chunk of get_document_text is already provided below as an MCP tool result — use it.
+            Optionally call list_asset_documents / get_asset / find_documents_by_sha256 / more get_document_text chunks.
+            Do NOT call get_document_meta repeatedly. Prefer deciding quickly.
             needs_replace ONLY if this upload supersedes older revision(s) already attached to the same assetId.
             Unattached org-wide duplicates with the same sha256 are NOT needs_replace — reply ok for a new equipment draft.
             After tools, reply with JSON ONLY (no markdown, no null):
@@ -281,11 +281,17 @@ class DocumentValidatorAgent(private val llm: LlmClient, private val mcp: McpToo
             if (mcp == null) {
                 llm.complete(LlmRequest(system = prompt)).content
             } else {
+                val textChunk =
+                    mcp.call(
+                        orgId,
+                        "get_document_text",
+                        """{"documentId":${JsonPrimitive(request.documentId)},"offset":0,"limit":12000}""",
+                    )
                 runToolLoopUntilContent(
                     llm,
                     mcp,
                     orgId,
-                    LlmRequest(system = prompt, tools = tools),
+                    LlmRequest(system = prompt, tools = tools, toolResults = listOf(textChunk)),
                     agent = "validator",
                     knownArgs = known,
                 )
@@ -351,6 +357,7 @@ private suspend fun runToolLoopUntilContent(
     knownArgs: Map<String, String> = emptyMap(),
 ): String {
     var current = request
+    var metaOnlyStreak = 0
     repeat(8) { iteration ->
         val response = llm.complete(current)
         if (response.toolCalls.isEmpty()) {
@@ -364,6 +371,8 @@ private suspend fun runToolLoopUntilContent(
             iteration + 1,
             response.toolCalls.joinToString(",") { it.name },
         )
+        metaOnlyStreak =
+            if (response.toolCalls.all { it.name == "get_document_meta" }) metaOnlyStreak + 1 else 0
         val results = mutableListOf<String>()
         response.toolCalls.forEach { call ->
             require(call.name in current.tools) { "Tool ${call.name} is not permitted" }
@@ -371,8 +380,29 @@ private suspend fun runToolLoopUntilContent(
             results += mcp.call(orgId, call.name, args)
         }
         current = current.copy(toolResults = current.toolResults + results)
+        if (metaOnlyStreak >= 2 || iteration >= 5) {
+            log.warn(
+                "event=agent_loop_finalize agent={} orgId={} iteration={} metaOnlyStreak={}",
+                agent,
+                orgId,
+                iteration + 1,
+                metaOnlyStreak,
+            )
+            return llm.complete(
+                current.copy(
+                    system = current.system + "\n\nStop calling tools. Reply with the required JSON ONLY.",
+                    tools = emptySet(),
+                ),
+            ).content
+        }
     }
-    throw IllegalStateException("LLM tool loop exceeded 8 iterations")
+    log.warn("event=agent_loop_finalize agent={} orgId={} reason=max_iterations", agent, orgId)
+    return llm.complete(
+        current.copy(
+            system = current.system + "\n\nStop calling tools. Reply with the required JSON ONLY.",
+            tools = emptySet(),
+        ),
+    ).content
 }
 
 private suspend fun runToolLoop(
@@ -385,6 +415,7 @@ private suspend fun runToolLoop(
 ): List<Pair<LlmToolCall, String>> {
     val results = mutableListOf<Pair<LlmToolCall, String>>()
     var current = request
+    var metaOnlyStreak = 0
     repeat(8) { iteration ->
         val response = llm.complete(current)
         if (response.toolCalls.isEmpty()) {
@@ -398,14 +429,26 @@ private suspend fun runToolLoop(
             iteration + 1,
             response.toolCalls.joinToString(",") { it.name },
         )
+        metaOnlyStreak =
+            if (response.toolCalls.all { it.name == "get_document_meta" || it.name == "list_asset_documents" }) {
+                metaOnlyStreak + 1
+            } else {
+                0
+            }
         response.toolCalls.forEach { call ->
             require(call.name in current.tools) { "Tool ${call.name} is not permitted" }
             val args = enrichToolArguments(call.name, call.arguments, knownArgs)
             results += call.copy(arguments = args) to mcp.call(orgId, call.name, args)
         }
         current = current.copy(toolResults = results.map { it.second })
+        // Leave room for mutating tools; break read-only stalls early.
+        if (metaOnlyStreak >= 3 && results.none { it.first.name == "update_draft_asset" || it.first.name == "create_draft_maintenance_map" }) {
+            log.warn("event=agent_loop_break_readonly agent={} orgId={} iteration={}", agent, orgId, iteration + 1)
+            return results
+        }
     }
-    throw IllegalStateException("LLM tool loop exceeded 8 iterations")
+    log.warn("event=agent_loop_max_iterations agent={} orgId={} toolCalls={}", agent, orgId, results.size)
+    return results
 }
 
 internal fun enrichToolArguments(
@@ -454,11 +497,18 @@ class EquipmentCardAgent(private val llm: LlmClient, private val mcp: McpToolCli
     suspend fun create(request: EquipmentCardRequest, orgId: String): EquipmentCardResult {
         val known = mapOf("documentId" to request.documentId, "siteId" to request.siteId, "assetId" to request.assetId)
         val tools = setOf("get_document_text", "list_asset_documents", "update_draft_asset")
+        val textChunk =
+            mcp.call(
+                orgId,
+                "get_document_text",
+                """{"documentId":${JsonPrimitive(request.documentId)},"offset":0,"limit":16000}""",
+            )
         val prompt =
             """
             You enrich an EXISTING draft asset. assetId=${request.assetId}, siteId=${request.siteId}, documentId=${request.documentId}.
-            1) Call get_document_text for documentId=${request.documentId} (and list_asset_documents if needed).
-            2) You MUST call update_draft_asset with assetId=${request.assetId} and fields name, category, description from the manual.
+            A get_document_text chunk is already provided as an MCP tool result.
+            You MUST call update_draft_asset with assetId=${request.assetId} and fields name, category, description from the manual.
+            Optionally call more get_document_text / list_asset_documents first.
             Do NOT create a new asset. Do NOT answer with plain text only — use the update_draft_asset tool.
             """.trimIndent()
         var calls =
@@ -466,7 +516,7 @@ class EquipmentCardAgent(private val llm: LlmClient, private val mcp: McpToolCli
                 llm,
                 mcp,
                 orgId,
-                LlmRequest(prompt, tools = tools),
+                LlmRequest(prompt, tools = tools, toolResults = listOf(textChunk)),
                 agent = "equipment_card",
                 knownArgs = known,
             )
@@ -502,11 +552,18 @@ class TechnologistAgent(private val llm: LlmClient, private val mcp: McpToolClie
     suspend fun createMap(documentId: String, siteId: String, assetId: String, orgId: String): String {
         val known = mapOf("documentId" to documentId, "siteId" to siteId, "assetId" to assetId)
         val tools = setOf("get_document_text", "list_asset_documents", "create_draft_maintenance_map")
+        val textChunk =
+            mcp.call(
+                orgId,
+                "get_document_text",
+                """{"documentId":${JsonPrimitive(documentId)},"offset":0,"limit":16000}""",
+            )
         val prompt =
             """
             Create a PPR maintenance map for existing asset $assetId at site $siteId using document $documentId.
-            1) Call get_document_text for the document.
-            2) You MUST call create_draft_maintenance_map with assetId=$assetId, title, and items[] (title, kind, interval, criticality).
+            A get_document_text chunk is already provided as an MCP tool result.
+            You MUST call create_draft_maintenance_map with assetId=$assetId, title, and items[] (title, kind, interval, criticality).
+            Optionally call more get_document_text / list_asset_documents first.
             Do not create an asset. Do not answer with plain text only — use create_draft_maintenance_map.
             """.trimIndent()
         var calls =
@@ -514,7 +571,7 @@ class TechnologistAgent(private val llm: LlmClient, private val mcp: McpToolClie
                 llm,
                 mcp,
                 orgId,
-                LlmRequest(prompt, tools = tools),
+                LlmRequest(prompt, tools = tools, toolResults = listOf(textChunk)),
                 agent = "technologist",
                 knownArgs = known,
             )
