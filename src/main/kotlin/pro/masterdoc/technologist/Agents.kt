@@ -577,10 +577,9 @@ class EquipmentCardAgent(private val llm: LlmClient, private val mcp: McpToolCli
         val prompt =
             """
             You enrich an EXISTING draft asset. assetId=${request.assetId}, siteId=${request.siteId}, documentId=${request.documentId}.
-            A get_document_text chunk is already provided as an MCP tool result.
-            You MUST call update_draft_asset with assetId=${request.assetId} and fields name, category, description from the manual.
-            Optionally call more get_document_text / list_asset_documents first.
-            Do NOT create a new asset. Do NOT answer with plain text only — use the update_draft_asset tool.
+            A get_document_text chunk is already provided as an MCP tool result — use the real equipment/manual title from it.
+            You MUST call update_draft_asset once with assetId=${request.assetId}, concrete name (not "manual"), category, description.
+            Do NOT invent fantasy categories. Do NOT create a new asset. Do NOT answer with plain text only.
             """.trimIndent()
         var calls =
             runToolLoop(
