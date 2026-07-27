@@ -84,8 +84,9 @@ jobs:
             'DOCUMENT_BASE_URL=http://host.docker.internal:8093' \
             'DOCUMENT_MCP_BASE_URL=http://host.docker.internal:8097' \
             'MCP_BASE_URL=http://host.docker.internal:8094' \
+            'MAINTENANCE_MCP_BASE_URL=http://host.docker.internal:8099' \
             'CATALOG_BASE_URL=http://host.docker.internal:8091' \
-            'DASHBOARD_BASE_URL=http://host.docker.internal:8092' \
+            'MAINTENANCE_SERVICE_BASE_URL=http://host.docker.internal:8098' \
             'OPENROUTER_MODEL=google/gemini-2.5-flash' \
             'OPENROUTER_HTTPS_PROXY=http://91.207.75.72:8888' \
             'SMOKE_ORG_IDS=383177088934346755' \

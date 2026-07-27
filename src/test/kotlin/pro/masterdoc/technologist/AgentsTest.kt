@@ -22,6 +22,23 @@ import kotlinx.serialization.json.put
 
 class AgentsTest {
     @Test
+    fun routingSendsMaintenanceMapToolsToMaintenanceMcp() = runBlocking {
+        val technologist = RecordingTools("""{"ok":true}""")
+        val document = RecordingTools("""{"ok":true}""")
+        val maintenance = RecordingTools("""{"ok":true}""")
+        val routing = RoutingMcpToolClient(technologist, document, maintenance)
+
+        routing.call("org-1", "create_draft_maintenance_map", "{}")
+        routing.call("org-1", "update_draft_maintenance_map", "{}")
+        routing.call("org-1", "create_draft_asset", "{}")
+        routing.call("org-1", "get_document_text", "{}")
+
+        assertEquals(listOf("create_draft_maintenance_map", "update_draft_maintenance_map"), maintenance.calls)
+        assertEquals(listOf("create_draft_asset"), technologist.calls)
+        assertEquals(listOf("get_document_text"), document.calls)
+    }
+
+    @Test
     fun validatorReturnsRejectFromLlm() = runBlocking {
         val agent = DocumentValidatorAgent(FakeLlm("""{"status":"reject","explanation":"Unreadable scan"}"""))
 
@@ -128,8 +145,9 @@ class AgentsTest {
                     documentBaseUrl = "http://document",
                     documentMcpBaseUrl = "http://document-mcp",
                     mcpBaseUrl = "http://mcp",
+                    maintenanceMcpBaseUrl = "http://maintenance-mcp",
                     catalogBaseUrl = "http://catalog",
-                    dashboardBaseUrl = "http://dashboard",
+                    maintenanceServiceBaseUrl = "http://maintenance-service",
                     smokeOrgIds = setOf("smoke"),
                     llm = llm,
                     mcp = tools,

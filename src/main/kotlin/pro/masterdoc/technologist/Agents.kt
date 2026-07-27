@@ -63,13 +63,25 @@ private val documentMcpTools =
         "delete_document",
     )
 
-/** Routes document tools to document-mcp and draft/mutation tools to technologist-mcp. */
+private val maintenanceMcpTools =
+    setOf(
+        "create_draft_maintenance_map",
+        "update_draft_maintenance_map",
+    )
+
+/** Routes document, maintenance-map, and asset tools to their owning MCP services. */
 class RoutingMcpToolClient(
     private val technologist: McpToolClient,
     private val document: McpToolClient,
+    private val maintenance: McpToolClient,
 ) : McpToolClient {
     override suspend fun call(orgId: String, tool: String, argumentsJson: String): String {
-        val client = if (tool in documentMcpTools) document else technologist
+        val client =
+            when (tool) {
+                in documentMcpTools -> document
+                in maintenanceMcpTools -> maintenance
+                else -> technologist
+            }
         return client.call(orgId, tool, argumentsJson)
     }
 }

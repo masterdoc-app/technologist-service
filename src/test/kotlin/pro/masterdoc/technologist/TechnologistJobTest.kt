@@ -4,11 +4,14 @@ import io.ktor.client.HttpClient
 import io.ktor.client.engine.mock.MockEngine
 import io.ktor.client.engine.mock.respond
 import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
+import io.ktor.client.request.header
+import io.ktor.client.request.post
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.content.TextContent
 import io.ktor.http.headersOf
 import io.ktor.serialization.kotlinx.json.json
+import io.ktor.server.testing.testApplication
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
@@ -16,6 +19,48 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 
 class TechnologistJobTest {
+    @Test
+    fun confirmPackageCallsMaintenanceService() = testApplication {
+        var confirmedUrl: String? = null
+        val engine =
+            MockEngine { request ->
+                if (request.url.encodedPath == "/maintenance-maps/map-1/confirm") {
+                    confirmedUrl = request.url.toString()
+                }
+                respond("{}", HttpStatusCode.OK, headersOf(HttpHeaders.ContentType, "application/json"))
+            }
+        val upstream =
+            HttpClient(engine) {
+                install(ContentNegotiation) { json(Json { ignoreUnknownKeys = true }) }
+            }
+        val jobs = JobStore()
+        val job = jobs.create("org-1", "doc-1", "site-1", "asset-1")
+        jobs.update(job.id) { it.copy(status = JobStatus.succeeded, draftMapId = "map-1") }
+        application {
+            module(
+                TechnologistDeps(
+                    documentBaseUrl = "http://document",
+                    documentMcpBaseUrl = "http://document-mcp",
+                    mcpBaseUrl = "http://technologist-mcp",
+                    maintenanceMcpBaseUrl = "http://maintenance-mcp",
+                    catalogBaseUrl = "http://catalog",
+                    maintenanceServiceBaseUrl = "http://maintenance-service",
+                    http = upstream,
+                ),
+                jobs,
+                kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Unconfined),
+            )
+        }
+
+        val response =
+            client.post("/ai/technologist/jobs/${job.id}/confirm-package") {
+                header("X-Org-Id", "org-1")
+            }
+
+        assertEquals(HttpStatusCode.OK, response.status)
+        assertEquals("http://maintenance-service/maintenance-maps/map-1/confirm", confirmedUrl)
+    }
+
     @Test
     fun runnerCreatesMapForExistingAssetWithoutConfirm() =
         runBlocking {
@@ -69,8 +114,9 @@ class TechnologistJobTest {
                     documentBaseUrl = "http://document",
                     documentMcpBaseUrl = "http://document-mcp",
                     mcpBaseUrl = "http://mcp",
+                    maintenanceMcpBaseUrl = "http://maintenance-mcp",
                     catalogBaseUrl = "http://catalog",
-                    dashboardBaseUrl = "http://dashboard",
+                    maintenanceServiceBaseUrl = "http://maintenance-service",
                     http = http,
                     smokeOrgIds = setOf("org-1"),
                 )

@@ -58,21 +58,23 @@ fun main() {
             documentBaseUrl = System.getenv("DOCUMENT_BASE_URL") ?: "http://127.0.0.1:8093",
             documentMcpBaseUrl = System.getenv("DOCUMENT_MCP_BASE_URL") ?: "http://127.0.0.1:8097",
             mcpBaseUrl = System.getenv("MCP_BASE_URL") ?: "http://127.0.0.1:8094",
+            maintenanceMcpBaseUrl = System.getenv("MAINTENANCE_MCP_BASE_URL") ?: "http://127.0.0.1:8099",
             catalogBaseUrl = System.getenv("CATALOG_BASE_URL") ?: "http://127.0.0.1:8091",
-            dashboardBaseUrl = System.getenv("DASHBOARD_BASE_URL") ?: "http://127.0.0.1:8092",
+            maintenanceServiceBaseUrl = System.getenv("MAINTENANCE_SERVICE_BASE_URL") ?: "http://127.0.0.1:8098",
             openRouterApiKey = System.getenv("OPENROUTER_API_KEY").orEmpty(),
             openRouterModel = System.getenv("OPENROUTER_MODEL") ?: "google/gemini-2.5-flash",
             openRouterHttpsProxy = openRouterHttpsProxy,
             smokeOrgIds = (System.getenv("SMOKE_ORG_IDS") ?: "383177088934346755").split(",").map { it.trim() }.filter { it.isNotEmpty() }.toSet(),
         )
     log.info(
-        "event=startup port={} documentBaseUrl={} documentMcpBaseUrl={} mcpBaseUrl={} catalogBaseUrl={} dashboardBaseUrl={} openRouterModel={} openRouterKeyConfigured={} openRouterHttpsProxy={} smokeOrgIds={}",
+        "event=startup port={} documentBaseUrl={} documentMcpBaseUrl={} mcpBaseUrl={} maintenanceMcpBaseUrl={} catalogBaseUrl={} maintenanceServiceBaseUrl={} openRouterModel={} openRouterKeyConfigured={} openRouterHttpsProxy={} smokeOrgIds={}",
         port,
         deps.documentBaseUrl,
         deps.documentMcpBaseUrl,
         deps.mcpBaseUrl,
+        deps.maintenanceMcpBaseUrl,
         deps.catalogBaseUrl,
-        deps.dashboardBaseUrl,
+        deps.maintenanceServiceBaseUrl,
         deps.openRouterModel,
         deps.openRouterApiKey.isNotBlank(),
         deps.openRouterHttpsProxy ?: "-",
@@ -101,8 +103,9 @@ data class TechnologistDeps(
     val documentBaseUrl: String,
     val documentMcpBaseUrl: String,
     val mcpBaseUrl: String,
+    val maintenanceMcpBaseUrl: String,
     val catalogBaseUrl: String,
-    val dashboardBaseUrl: String,
+    val maintenanceServiceBaseUrl: String,
     val openRouterApiKey: String = "",
     val openRouterModel: String = "google/gemini-2.5-flash",
     val openRouterHttpsProxy: String? = null,
@@ -114,7 +117,8 @@ data class TechnologistDeps(
     val llm: LlmClient = OpenRouterClient(openRouterHttpClient(openRouterHttpsProxy), openRouterApiKey, openRouterModel),
     val mcp: McpToolClient = HttpMcpToolClient(http, mcpBaseUrl),
     val documentMcp: McpToolClient = HttpMcpToolClient(http, documentMcpBaseUrl),
-    val agentMcp: McpToolClient = RoutingMcpToolClient(mcp, documentMcp),
+    val maintenanceMcp: McpToolClient = HttpMcpToolClient(http, maintenanceMcpBaseUrl),
+    val agentMcp: McpToolClient = RoutingMcpToolClient(mcp, documentMcp, maintenanceMcp),
 )
 
 fun Application.module(
@@ -178,7 +182,7 @@ fun Application.module(
             job.draftAssetId?.let { assetId ->
                 deps.http.post("${deps.catalogBaseUrl}/assets/$assetId/confirm") { header("X-Org-Id", orgId) }
             }
-            deps.http.post("${deps.dashboardBaseUrl}/maintenance-maps/$mapId/confirm") { header("X-Org-Id", orgId) }
+            deps.http.post("${deps.maintenanceServiceBaseUrl}/maintenance-maps/$mapId/confirm") { header("X-Org-Id", orgId) }
             log.info(
                 "event=package_confirmed jobId={} orgId={} assetId={} mapId={}",
                 job.id,
