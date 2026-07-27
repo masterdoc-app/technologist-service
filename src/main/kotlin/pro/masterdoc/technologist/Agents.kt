@@ -305,8 +305,8 @@ class DocumentValidatorAgent(private val llm: LlmClient, private val mcp: McpToo
             Do NOT call get_document_meta repeatedly. Prefer deciding quickly.
             Reject only if the document is unreadable, empty, unrelated to equipment/ТОиР, or clearly not a manual/passport/instruction.
             A bridge/road construction maintenance instruction IS valid equipment documentation — reply ok.
-            needs_replace ONLY if this upload supersedes older revision(s) already attached to the same assetId.
-            Unattached org-wide duplicates with the same sha256 are NOT needs_replace — reply ok for a new equipment draft.
+            needs_replace is unused for replay — one equipment has one document; to re-upload, delete the equipment first.
+            Unattached org-wide duplicates with the same sha256 must be reject: tell the user to delete the existing equipment.
             After tools, reply with JSON ONLY (no markdown, no null):
             {"status":"ok"} OR
             {"status":"reject","explanation":"...full reason..."} OR

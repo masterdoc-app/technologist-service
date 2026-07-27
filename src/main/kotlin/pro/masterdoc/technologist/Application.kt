@@ -5,10 +5,12 @@ import io.ktor.client.engine.ProxyBuilder
 import io.ktor.client.engine.cio.CIO
 import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.plugins.contentnegotiation.ContentNegotiation as ClientCN
+import io.ktor.client.request.get
 import io.ktor.client.request.header
 import io.ktor.client.request.patch
 import io.ktor.client.request.post
 import io.ktor.client.request.setBody
+import io.ktor.client.statement.bodyAsText
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.Url
 import io.ktor.http.ContentType
@@ -191,6 +193,35 @@ fun Application.module(
             val req = call.receive<DocumentValidationRequest>()
             val smoke = orgId in deps.smokeOrgIds
             val createdSkeleton = req.assetId.isNullOrBlank()
+            if (createdSkeleton && !smoke) {
+                val existing =
+                    findEquipmentHoldingSameDocumentContent(
+                        http = deps.http,
+                        documentBaseUrl = deps.documentBaseUrl,
+                        catalogBaseUrl = deps.catalogBaseUrl,
+                        orgId = orgId,
+                        documentId = req.documentId,
+                    )
+                if (existing != null) {
+                    log.info(
+                        "event=validator_reject_duplicate_document orgId={} documentId={} assetId={} assetName={}",
+                        orgId,
+                        req.documentId,
+                        existing.id,
+                        existing.name,
+                    )
+                    call.respond(
+                        DocumentValidatorResponse(
+                            status = "reject",
+                            explanation =
+                                "Этот PDF уже привязан к оборудованию «${existing.name}». " +
+                                    "Удалите оборудование, чтобы загрузить документ снова.",
+                            draftAssetId = existing.id,
+                        ),
+                    )
+                    return@post
+                }
+            }
             val assetId =
                 if (createdSkeleton) {
                     createValidatorSkeleton(deps.mcp, orgId, req.siteId, req.documentId)
@@ -313,6 +344,45 @@ private suspend fun createValidatorSkeleton(mcp: McpToolClient, orgId: String, s
     val asset = Json { ignoreUnknownKeys = true }.parseToJsonElement(raw).jsonObject.let { it["result"]?.jsonObject ?: it }
     return asset["id"]?.jsonPrimitive?.content ?: error("Skeleton asset creation returned no id")
 }
+
+@Serializable
+private data class DocumentMetaBrief(val id: String, val sha256: String = "", val filename: String = "")
+
+@Serializable
+private data class DocumentListBrief(val items: List<DocumentMetaBrief> = emptyList())
+
+@Serializable
+private data class AssetBrief(val id: String, val name: String, val documentIds: List<String> = emptyList())
+
+@Serializable
+private data class AssetListBrief(val items: List<AssetBrief> = emptyList())
+
+private suspend fun findEquipmentHoldingSameDocumentContent(
+    http: HttpClient,
+    documentBaseUrl: String,
+    catalogBaseUrl: String,
+    orgId: String,
+    documentId: String,
+): AssetBrief? =
+    runCatching {
+        val json = Json { ignoreUnknownKeys = true }
+        val metaBody =
+            http.get("$documentBaseUrl/documents/$documentId") { header("X-Org-Id", orgId) }.bodyAsText()
+        val sha256 =
+            json.decodeFromString(DocumentMetaBrief.serializer(), metaBody).sha256.takeIf { it.isNotBlank() }
+                ?: return@runCatching null
+        val twinsBody =
+            http.get("$documentBaseUrl/documents?sha256=$sha256") {
+                header("X-Org-Id", orgId)
+            }.bodyAsText()
+        val twinIds =
+            json.decodeFromString(DocumentListBrief.serializer(), twinsBody).items.map { it.id }.toSet()
+        if (twinIds.isEmpty()) return@runCatching null
+        val assetsBody =
+            http.get("$catalogBaseUrl/assets") { header("X-Org-Id", orgId) }.bodyAsText()
+        val assets = json.decodeFromString(AssetListBrief.serializer(), assetsBody).items
+        assets.firstOrNull { asset -> asset.documentIds.any { it in twinIds } }
+    }.getOrNull()
 
 private suspend fun linkDocumentToAsset(http: HttpClient, catalogBaseUrl: String, orgId: String, assetId: String, documentId: String) {
     http.patch("$catalogBaseUrl/assets/$assetId") {
