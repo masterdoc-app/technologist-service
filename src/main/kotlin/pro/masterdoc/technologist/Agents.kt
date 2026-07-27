@@ -291,7 +291,10 @@ class DocumentValidatorAgent(private val llm: LlmClient, private val mcp: McpToo
                 request.assetId?.takeIf { it.isNotBlank() }?.let { put("assetId", it) }
             }
         val assetHint =
-            request.assetId?.let { "Existing assetId=$it — document must match that equipment; use list_asset_documents/get_asset." }
+            request.assetId?.let {
+                "Existing assetId=$it may be a NEW skeleton draft named «Черновик…» — that placeholder name is expected and must NOT cause reject. " +
+                    "Validate that the uploaded document itself is usable as an equipment/manual source for a new card (or matches real equipment if the asset is already enriched)."
+            }
                 ?: "No asset yet — document must be a self-contained equipment manual suitable for a new card."
         val prompt =
             """
@@ -300,6 +303,8 @@ class DocumentValidatorAgent(private val llm: LlmClient, private val mcp: McpToo
             A first chunk of get_document_text is already provided below as an MCP tool result — use it.
             Optionally call list_asset_documents / get_asset / find_documents_by_sha256 / more get_document_text chunks.
             Do NOT call get_document_meta repeatedly. Prefer deciding quickly.
+            Reject only if the document is unreadable, empty, unrelated to equipment/ТОиР, or clearly not a manual/passport/instruction.
+            A bridge/road construction maintenance instruction IS valid equipment documentation — reply ok.
             needs_replace ONLY if this upload supersedes older revision(s) already attached to the same assetId.
             Unattached org-wide duplicates with the same sha256 are NOT needs_replace — reply ok for a new equipment draft.
             After tools, reply with JSON ONLY (no markdown, no null):
@@ -527,39 +532,93 @@ internal fun enrichToolArguments(
             ) {
                 parsed["title"] = JsonPrimitive("ППР")
             }
-            if (!parsed.containsKey("items") || parsed["items"] is JsonNull) {
-                parsed["items"] =
-                    buildJsonArray {
-                        add(
-                            buildJsonObject {
-                                put("title", "Визуальный осмотр")
-                                put("kind", "inspection")
-                                put("interval", buildJsonObject { put("every", 30); put("unit", "days") })
-                                put("criticality", "medium")
-                            },
-                        )
-                        add(
-                            buildJsonObject {
-                                put("title", "Плановое ТО")
-                                put("kind", "service")
-                                put("interval", buildJsonObject { put("every", 180); put("unit", "days") })
-                                put("criticality", "medium")
-                            },
-                        )
-                        add(
-                            buildJsonObject {
-                                put("title", "Капитальный ремонт")
-                                put("kind", "overhaul")
-                                put("interval", buildJsonObject { put("every", 1825); put("unit", "days") })
-                                put("criticality", "high")
-                            },
-                        )
-                    }
-            }
+            parsed["items"] = normalizeMaintenanceItems(parsed["items"])
         }
         "update_draft_asset" -> putIfBlank("assetId")
     }
     return JsonObject(parsed).toString()
+}
+
+private fun defaultMaintenanceItems() =
+    buildJsonArray {
+        add(
+            buildJsonObject {
+                put("title", "Визуальный осмотр")
+                put("kind", "inspection")
+                put("interval", buildJsonObject { put("every", 30); put("unit", "days") })
+                put("criticality", "medium")
+            },
+        )
+        add(
+            buildJsonObject {
+                put("title", "Плановое ТО")
+                put("kind", "service")
+                put("interval", buildJsonObject { put("every", 180); put("unit", "days") })
+                put("criticality", "medium")
+            },
+        )
+        add(
+            buildJsonObject {
+                put("title", "Капитальный ремонт")
+                put("kind", "overhaul")
+                put("interval", buildJsonObject { put("every", 1825); put("unit", "days") })
+                put("criticality", "high")
+            },
+        )
+    }
+
+internal fun normalizeMaintenanceItems(raw: JsonElement?): JsonElement {
+    val arr = raw?.let { runCatching { it.jsonArray }.getOrNull() }
+    if (arr == null || arr.isEmpty()) return defaultMaintenanceItems()
+    val kinds = setOf("inspection", "service", "overhaul")
+    val units = setOf("days", "hours", "cycles")
+    val crits = setOf("low", "medium", "high")
+    val normalized =
+        buildJsonArray {
+            arr.forEach { el ->
+                val obj = el as? JsonObject ?: return@forEach
+                val title = obj["title"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: return@forEach
+                val kindRaw = obj["kind"]?.jsonPrimitive?.contentOrNull?.lowercase().orEmpty()
+                val kind =
+                    when {
+                        kindRaw in kinds -> kindRaw
+                        kindRaw.contains("inspect") || kindRaw.contains("осмотр") || kindRaw.contains("check") -> "inspection"
+                        kindRaw.contains("overhaul") || kindRaw.contains("капит") || kindRaw.contains("repair") -> "overhaul"
+                        else -> "service"
+                    }
+                val intervalObj = obj["interval"] as? JsonObject
+                val every =
+                    intervalObj?.get("every")?.jsonPrimitive?.contentOrNull?.toIntOrNull()
+                        ?: obj["every"]?.jsonPrimitive?.contentOrNull?.toIntOrNull()
+                        ?: 30
+                val unitRaw = intervalObj?.get("unit")?.jsonPrimitive?.contentOrNull?.lowercase().orEmpty()
+                val unit =
+                    when {
+                        unitRaw in units -> unitRaw
+                        unitRaw.startsWith("day") || unitRaw.contains("дн") -> "days"
+                        unitRaw.startsWith("hour") || unitRaw.contains("час") -> "hours"
+                        unitRaw.contains("cycle") || unitRaw.contains("цикл") -> "cycles"
+                        else -> "days"
+                    }
+                val critRaw = obj["criticality"]?.jsonPrimitive?.contentOrNull?.lowercase().orEmpty()
+                val criticality =
+                    when {
+                        critRaw in crits -> critRaw
+                        critRaw.contains("high") || critRaw.contains("выс") -> "high"
+                        critRaw.contains("low") || critRaw.contains("низ") -> "low"
+                        else -> "medium"
+                    }
+                add(
+                    buildJsonObject {
+                        put("title", title)
+                        put("kind", kind)
+                        put("interval", buildJsonObject { put("every", every.coerceAtLeast(1)); put("unit", unit) })
+                        put("criticality", criticality)
+                    },
+                )
+            }
+        }
+    return if (normalized.isEmpty()) defaultMaintenanceItems() else normalized
 }
 
 class EquipmentCardAgent(private val llm: LlmClient, private val mcp: McpToolClient) {
@@ -656,14 +715,30 @@ class TechnologistAgent(private val llm: LlmClient, private val mcp: McpToolClie
                     LlmRequest(
                         """
                         Previous turn failed: create_draft_maintenance_map was missing or failed.
-                        Call ONLY create_draft_maintenance_map for assetId=$assetId with title and at least 3 items
-                        (title, kind, interval.every, interval.unit, criticality). Arguments must be valid JSON object.
+                        Call ONLY create_draft_maintenance_map for assetId=$assetId with title and at least 3 items.
+                        Each item MUST use kind in [inspection,service,overhaul], interval.unit in [days,hours,cycles],
+                        criticality in [low,medium,high]. Arguments must be a valid JSON object.
                         """.trimIndent(),
                         tools = setOf("create_draft_maintenance_map"),
                     ),
                     agent = "technologist_retry",
                     knownArgs = known,
                 )
+        }
+        if (calls.none { it.first.name == "create_draft_maintenance_map" && mcpCallSucceeded(it.second) }) {
+            log.warn("event=technologist_fallback_map orgId={} assetId={}", orgId, assetId)
+            val fallback =
+                mcp.call(
+                    orgId,
+                    "create_draft_maintenance_map",
+                    enrichToolArguments(
+                        "create_draft_maintenance_map",
+                        """{"assetId":${JsonPrimitive(assetId)},"title":"ППР"}""",
+                        known,
+                    ),
+                )
+            require(mcpCallSucceeded(fallback)) { "Fallback create_draft_maintenance_map failed: $fallback" }
+            calls = calls + (LlmToolCall("create_draft_maintenance_map", "{}") to fallback)
         }
         val result = calls.lastOrNull { it.first.name == "create_draft_maintenance_map" && mcpCallSucceeded(it.second) }?.second
             ?: throw IllegalStateException("LLM did not create a draft maintenance map")

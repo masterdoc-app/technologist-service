@@ -118,6 +118,30 @@ class AgentsTest {
     }
 
     @Test
+    fun normalizeMaintenanceItemsCoercesBadEnums() {
+        val raw =
+            Json.parseToJsonElement(
+                """[{"title":"Осмотр балок","kind":"check","interval":{"every":90,"unit":"day"},"criticality":"mid"}]""",
+            )
+        val normalized = normalizeMaintenanceItems(raw).toString()
+        assertTrue(normalized.contains("\"kind\":\"inspection\""))
+        assertTrue(normalized.contains("\"unit\":\"days\""))
+        assertTrue(normalized.contains("\"criticality\":\"medium\""))
+    }
+
+    @Test
+    fun enrichCreateMapNormalizesInvalidItems() {
+        val enriched =
+            enrichToolArguments(
+                "create_draft_maintenance_map",
+                """{"assetId":"a1","title":"PPR","items":[{"title":"X","kind":"check","interval":{"every":1,"unit":"day"},"criticality":"mid"}]}""",
+                mapOf("assetId" to "a1"),
+            )
+        assertTrue(enriched.contains("\"kind\":\"inspection\""))
+        assertTrue(enriched.contains("\"unit\":\"days\""))
+    }
+
+    @Test
     fun validatorRetriesWhenFirstContentIsNull() = runBlocking {
         val llm =
             SequencingLlm(
