@@ -1,4 +1,5 @@
 # syntax=docker/dockerfile:1
+# bust-cache: 2026-07-27-e2e-redeploy
 FROM eclipse-temurin:21-jdk-alpine AS build
 WORKDIR /src
 COPY gradlew settings.gradle.kts build.gradle.kts ./
