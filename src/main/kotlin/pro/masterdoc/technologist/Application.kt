@@ -112,6 +112,7 @@ data class TechnologistDeps(
     val llm: LlmClient = OpenRouterClient(openRouterHttpClient(openRouterHttpsProxy), openRouterApiKey, openRouterModel),
     val mcp: McpToolClient = HttpMcpToolClient(http, mcpBaseUrl),
     val documentMcp: McpToolClient = HttpMcpToolClient(http, documentMcpBaseUrl),
+    val agentMcp: McpToolClient = RoutingMcpToolClient(mcp, documentMcp),
 )
 
 fun Application.module(
@@ -143,7 +144,7 @@ fun Application.module(
     }
     val runner = TechnologistRunner(deps, jobs, scope)
     val validator = DocumentValidatorAgent(deps.llm, deps.documentMcp)
-    val card = EquipmentCardAgent(deps.llm, deps.mcp)
+    val card = EquipmentCardAgent(deps.llm, deps.agentMcp)
     routing {
         get("/health") { call.respond(mapOf("status" to "ok")) }
         post("/ai/technologist") {

@@ -38,7 +38,7 @@ class TechnologistRunner(
                 if (smoke) {
                     createSmokeMap(job)
                 } else {
-                    TechnologistAgent(deps.llm, deps.mcp).createMap(job.documentId, job.siteId, job.assetId, job.orgId)
+                    TechnologistAgent(deps.llm, deps.agentMcp).createMap(job.documentId, job.siteId, job.assetId, job.orgId)
                 }
             jobs.update(jobId) { it.copy(status = JobStatus.succeeded, draftMapId = mapId, error = null) }
             log.info("event=job_succeeded jobId={} draftMapId={} smoke={}", jobId, mapId, smoke)

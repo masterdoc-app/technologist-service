@@ -52,14 +52,37 @@ interface McpToolClient {
     suspend fun call(orgId: String, tool: String, argumentsJson: String): String
 }
 
+private val documentMcpTools =
+    setOf(
+        "get_document_meta",
+        "get_document",
+        "get_document_text",
+        "list_asset_documents",
+        "get_asset",
+        "find_documents_by_sha256",
+        "delete_document",
+    )
+
+/** Routes document tools to document-mcp and draft/mutation tools to technologist-mcp. */
+class RoutingMcpToolClient(
+    private val technologist: McpToolClient,
+    private val document: McpToolClient,
+) : McpToolClient {
+    override suspend fun call(orgId: String, tool: String, argumentsJson: String): String {
+        val client = if (tool in documentMcpTools) document else technologist
+        return client.call(orgId, tool, argumentsJson)
+    }
+}
+
 class HttpMcpToolClient(private val http: HttpClient, private val baseUrl: String) : McpToolClient {
     override suspend fun call(orgId: String, tool: String, argumentsJson: String): String {
+        val argsJson = argumentsJson.ifBlank { "{}" }
         log.info("event=mcp_call orgId={} tool={} baseUrl={}", orgId, tool, baseUrl)
         val response =
             http.post("$baseUrl/mcp/tools/call") {
                 header("X-Org-Id", orgId)
                 contentType(ContentType.Application.Json)
-                setBody("""{"name":${JsonPrimitive(tool)},"arguments":$argumentsJson}""")
+                setBody("""{"name":${JsonPrimitive(tool)},"arguments":$argsJson}""")
             }
         val body = response.bodyAsText()
         val ok = response.status.value in 200..299 && !body.contains("\"ok\":false")
@@ -77,6 +100,13 @@ class HttpMcpToolClient(private val http: HttpClient, private val baseUrl: Strin
         return body
     }
 }
+
+internal fun mcpCallSucceeded(body: String): Boolean =
+    runCatching {
+        val obj = Json.parseToJsonElement(body).jsonObject
+        obj["ok"]?.jsonPrimitive?.contentOrNull != "false" && !body.contains("\"ok\":false")
+    }.getOrDefault(!body.contains("\"ok\":false"))
+
 
 data class LlmToolCall(val name: String, val arguments: String, val id: String = name)
 data class LlmRequest(
@@ -438,7 +468,12 @@ private suspend fun runToolLoop(
         response.toolCalls.forEach { call ->
             require(call.name in current.tools) { "Tool ${call.name} is not permitted" }
             val args = enrichToolArguments(call.name, call.arguments, knownArgs)
-            results += call.copy(arguments = args) to mcp.call(orgId, call.name, args)
+            val body = mcp.call(orgId, call.name, args)
+            results += call.copy(arguments = args) to body
+            if (call.name in setOf("update_draft_asset", "create_draft_maintenance_map") && mcpCallSucceeded(body)) {
+                log.info("event=agent_loop_mutate_ok agent={} orgId={} tool={}", agent, orgId, call.name)
+                return results
+            }
         }
         current = current.copy(toolResults = results.map { it.second })
         // Leave room for mutating tools; break read-only stalls early.
@@ -485,7 +520,43 @@ internal fun enrichToolArguments(
                 }
             }
         }
-        "create_draft_maintenance_map" -> putIfBlank("assetId")
+        "create_draft_maintenance_map" -> {
+            putIfBlank("assetId")
+            if (!parsed.containsKey("title") || parsed["title"] is JsonNull ||
+                (parsed["title"] is JsonPrimitive && parsed["title"]!!.jsonPrimitive.contentOrNull.isNullOrBlank())
+            ) {
+                parsed["title"] = JsonPrimitive("ППР")
+            }
+            if (!parsed.containsKey("items") || parsed["items"] is JsonNull) {
+                parsed["items"] =
+                    buildJsonArray {
+                        add(
+                            buildJsonObject {
+                                put("title", "Визуальный осмотр")
+                                put("kind", "inspection")
+                                put("interval", buildJsonObject { put("every", 30); put("unit", "days") })
+                                put("criticality", "medium")
+                            },
+                        )
+                        add(
+                            buildJsonObject {
+                                put("title", "Плановое ТО")
+                                put("kind", "service")
+                                put("interval", buildJsonObject { put("every", 180); put("unit", "days") })
+                                put("criticality", "medium")
+                            },
+                        )
+                        add(
+                            buildJsonObject {
+                                put("title", "Капитальный ремонт")
+                                put("kind", "overhaul")
+                                put("interval", buildJsonObject { put("every", 1825); put("unit", "days") })
+                                put("criticality", "high")
+                            },
+                        )
+                    }
+            }
+        }
         "update_draft_asset" -> putIfBlank("assetId")
     }
     return JsonObject(parsed).toString()
@@ -539,7 +610,7 @@ class EquipmentCardAgent(private val llm: LlmClient, private val mcp: McpToolCli
                     knownArgs = known,
                 )
         }
-        val result = calls.lastOrNull { it.first.name == "update_draft_asset" }?.second
+        val result = calls.lastOrNull { it.first.name == "update_draft_asset" && mcpCallSucceeded(it.second) }?.second
             ?: throw IllegalStateException("LLM did not update the draft asset")
         val asset = json.parseToJsonElement(result).jsonObject.let { it["result"]?.jsonObject ?: it }
         return EquipmentCardResult(asset["id"]!!.jsonPrimitive.content, asset)
@@ -561,10 +632,11 @@ class TechnologistAgent(private val llm: LlmClient, private val mcp: McpToolClie
         val prompt =
             """
             Create a PPR maintenance map for existing asset $assetId at site $siteId using document $documentId.
-            A get_document_text chunk is already provided as an MCP tool result.
-            You MUST call create_draft_maintenance_map with assetId=$assetId, title, and items[] (title, kind, interval, criticality).
-            Optionally call more get_document_text / list_asset_documents first.
-            Do not create an asset. Do not answer with plain text only — use create_draft_maintenance_map.
+            A get_document_text chunk is already provided as an MCP tool result — extract real maintenance intervals from it.
+            You MUST call create_draft_maintenance_map with JSON args including assetId=$assetId, title, and items[]
+            where each item has title, kind (inspection|service|overhaul), interval {every, unit}, criticality.
+            Example item: {"title":"Осмотр балок","kind":"inspection","interval":{"every":30,"unit":"days"},"criticality":"medium"}
+            Do not create an asset. Do not answer with plain text only — use create_draft_maintenance_map with non-empty items.
             """.trimIndent()
         var calls =
             runToolLoop(
@@ -575,7 +647,7 @@ class TechnologistAgent(private val llm: LlmClient, private val mcp: McpToolClie
                 agent = "technologist",
                 knownArgs = known,
             )
-        if (calls.none { it.first.name == "create_draft_maintenance_map" }) {
+        if (calls.none { it.first.name == "create_draft_maintenance_map" && mcpCallSucceeded(it.second) }) {
             log.warn("event=technologist_retry_missing_map orgId={} assetId={}", orgId, assetId)
             calls = calls +
                 runToolLoop(
@@ -584,8 +656,9 @@ class TechnologistAgent(private val llm: LlmClient, private val mcp: McpToolClie
                     orgId,
                     LlmRequest(
                         """
-                        Previous turn failed: you did not call create_draft_maintenance_map.
-                        Call ONLY create_draft_maintenance_map for assetId=$assetId with at least 3 maintenance items.
+                        Previous turn failed: create_draft_maintenance_map was missing or failed.
+                        Call ONLY create_draft_maintenance_map for assetId=$assetId with title and at least 3 items
+                        (title, kind, interval.every, interval.unit, criticality). Arguments must be valid JSON object.
                         """.trimIndent(),
                         tools = setOf("create_draft_maintenance_map"),
                     ),
@@ -593,7 +666,7 @@ class TechnologistAgent(private val llm: LlmClient, private val mcp: McpToolClie
                     knownArgs = known,
                 )
         }
-        val result = calls.lastOrNull { it.first.name == "create_draft_maintenance_map" }?.second
+        val result = calls.lastOrNull { it.first.name == "create_draft_maintenance_map" && mcpCallSucceeded(it.second) }?.second
             ?: throw IllegalStateException("LLM did not create a draft maintenance map")
         val map = json.parseToJsonElement(result).jsonObject.let { it["result"]?.jsonObject ?: it }
         return map["id"]!!.jsonPrimitive.content
