@@ -56,6 +56,31 @@ class AgentsTest {
     }
 
     @Test
+    fun equipmentCardPromptRequiresInventoryNoProposal() = runBlocking {
+        val tools = RecordingTools("""{"id":"asset-1","name":"Pump","inventoryNo":"ИНВ-7"}""")
+        val llm =
+            SequencingLlm(
+                listOf(
+                    LlmResponse(
+                        "",
+                        listOf(
+                            LlmToolCall(
+                                "update_draft_asset",
+                                """{"name":"Pump","inventoryNo":"ИНВ-7","category":"pump","description":"x"}""",
+                            ),
+                        ),
+                    ),
+                ),
+            )
+        val agent = EquipmentCardAgent(llm, tools)
+
+        agent.create(EquipmentCardRequest("doc-1", "site-1", "asset-1"), "org-1")
+
+        assertTrue(llm.requests.first().system.contains("inventoryNo"))
+        assertTrue(tools.arguments.last().contains("\"inventoryNo\":\"ИНВ-7\""))
+    }
+
+    @Test
     fun technologistCreatesMapForProvidedAssetOnly() = runBlocking {
         val tools = RecordingTools("""{"id":"map-1"}""")
         val agent =
