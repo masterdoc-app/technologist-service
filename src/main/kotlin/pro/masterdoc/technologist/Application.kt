@@ -360,7 +360,13 @@ class JobStore {
     fun create(orgId: String, documentId: String, siteId: String, assetId: String): TechnologistJob {
         byDocument["$orgId:$documentId"]?.let { existingId ->
             val existing = byId[existingId]
-            if (existing != null && existing.status != JobStatus.failed) return existing
+            // Only coalesce in-flight jobs. Reusing succeeded returns a stale draftMapId
+            // after dashboard restarts wipe in-memory maps.
+            if (existing != null &&
+                (existing.status == JobStatus.queued || existing.status == JobStatus.running)
+            ) {
+                return existing
+            }
         }
         val job =
             TechnologistJob(
