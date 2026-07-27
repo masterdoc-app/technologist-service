@@ -50,8 +50,15 @@ jobs:
 
       - name: Build image archive
         run: |
-          docker build -t "${IMAGE_NAME}:${{ github.sha }}" -t "${IMAGE_NAME}:latest" .
+          docker build --build-arg CACHEBUST="${{ github.sha }}" \
+            -t "${IMAGE_NAME}:${{ github.sha }}" -t "${IMAGE_NAME}:latest" .
           docker save "${IMAGE_NAME}:${{ github.sha }}" | gzip > /tmp/service.tar.gz
+          # Prove the image contains current routes + logback before shipping
+          CID=$(docker create "${IMAGE_NAME}:${{ github.sha }}")
+          docker cp "$CID:/app/lib" /tmp/tech-lib
+          docker rm "$CID"
+          ls /tmp/tech-lib | grep -i logback-classic
+          strings /tmp/tech-lib/technologist-service-0.1.0.jar | grep -q 'document-validator'
 
       - name: Load SSH key
         env:
