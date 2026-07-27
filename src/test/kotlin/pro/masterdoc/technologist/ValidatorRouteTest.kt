@@ -57,7 +57,7 @@ class ValidatorRouteTest {
 
         assertEquals(HttpStatusCode.OK, response.status)
         assertTrue(response.bodyAsText().contains(""""draftAssetId":"asset-skeleton""""))
-        assertEquals(listOf("create_draft_asset"), mcp.calls)
+        assertEquals(listOf("create_draft_asset", "get_document_text"), mcp.calls)
         assertEquals("/assets/asset-skeleton/reject", rejectPath)
     }
 }
