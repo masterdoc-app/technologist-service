@@ -61,13 +61,14 @@ fun main() {
             maintenanceMcpBaseUrl = System.getenv("MAINTENANCE_MCP_BASE_URL") ?: "http://127.0.0.1:8099",
             catalogBaseUrl = System.getenv("CATALOG_BASE_URL") ?: "http://127.0.0.1:8091",
             maintenanceServiceBaseUrl = System.getenv("MAINTENANCE_SERVICE_BASE_URL") ?: "http://127.0.0.1:8098",
+            dashboardBaseUrl = System.getenv("DASHBOARD_BASE_URL") ?: "http://127.0.0.1:8092",
             openRouterApiKey = System.getenv("OPENROUTER_API_KEY").orEmpty(),
             openRouterModel = System.getenv("OPENROUTER_MODEL") ?: "google/gemini-2.5-flash",
             openRouterHttpsProxy = openRouterHttpsProxy,
             smokeOrgIds = (System.getenv("SMOKE_ORG_IDS") ?: "383177088934346755").split(",").map { it.trim() }.filter { it.isNotEmpty() }.toSet(),
         )
     log.info(
-        "event=startup port={} documentBaseUrl={} documentMcpBaseUrl={} mcpBaseUrl={} maintenanceMcpBaseUrl={} catalogBaseUrl={} maintenanceServiceBaseUrl={} openRouterModel={} openRouterKeyConfigured={} openRouterHttpsProxy={} smokeOrgIds={}",
+        "event=startup port={} documentBaseUrl={} documentMcpBaseUrl={} mcpBaseUrl={} maintenanceMcpBaseUrl={} catalogBaseUrl={} maintenanceServiceBaseUrl={} dashboardBaseUrl={} openRouterModel={} openRouterKeyConfigured={} openRouterHttpsProxy={} smokeOrgIds={}",
         port,
         deps.documentBaseUrl,
         deps.documentMcpBaseUrl,
@@ -75,6 +76,7 @@ fun main() {
         deps.maintenanceMcpBaseUrl,
         deps.catalogBaseUrl,
         deps.maintenanceServiceBaseUrl,
+        deps.dashboardBaseUrl,
         deps.openRouterModel,
         deps.openRouterApiKey.isNotBlank(),
         deps.openRouterHttpsProxy ?: "-",
@@ -106,6 +108,7 @@ data class TechnologistDeps(
     val maintenanceMcpBaseUrl: String,
     val catalogBaseUrl: String,
     val maintenanceServiceBaseUrl: String,
+    val dashboardBaseUrl: String = "http://127.0.0.1:8092",
     val openRouterApiKey: String = "",
     val openRouterModel: String = "google/gemini-2.5-flash",
     val openRouterHttpsProxy: String? = null,
@@ -119,6 +122,7 @@ data class TechnologistDeps(
     val documentMcp: McpToolClient = HttpMcpToolClient(http, documentMcpBaseUrl),
     val maintenanceMcp: McpToolClient = HttpMcpToolClient(http, maintenanceMcpBaseUrl),
     val agentMcp: McpToolClient = RoutingMcpToolClient(mcp, documentMcp, maintenanceMcp),
+    val workOrders: WorkOrderClient = HttpWorkOrderClient(http, dashboardBaseUrl),
 )
 
 fun Application.module(
@@ -151,8 +155,40 @@ fun Application.module(
     val runner = TechnologistRunner(deps, jobs, scope)
     val validator = DocumentValidatorAgent(deps.llm, deps.documentMcp)
     val card = EquipmentCardAgent(deps.llm, deps.agentMcp)
+    val mentor = MentorAgent(deps.llm, deps.documentMcp)
     routing {
         get("/health") { call.respond(mapOf("status" to "ok")) }
+        post("/ai/mentor") {
+            val orgId = call.request.header("X-Org-Id") ?: "default-org"
+            val userId = call.request.header("X-User-Id")?.takeIf { it.isNotBlank() }
+                ?: throw IllegalArgumentException("X-User-Id required")
+            val req = call.receive<MentorRequest>()
+            require(req.workOrderId.isNotBlank()) { "workOrderId required" }
+            require(req.message.isNotBlank()) { "message required" }
+            val wo = deps.workOrders.get(orgId, req.workOrderId)
+            if (wo.assigneeId != userId) {
+                log.warn(
+                    "event=mentor_forbidden orgId={} workOrderId={} userId={} assigneeId={}",
+                    orgId,
+                    req.workOrderId,
+                    userId,
+                    wo.assigneeId ?: "-",
+                )
+                call.respondText("Only the work order assignee may use the mentor", status = HttpStatusCode.Forbidden)
+                return@post
+            }
+            log.info(
+                "event=mentor_started orgId={} workOrderId={} userId={} assetId={} historyTurns={}",
+                orgId,
+                wo.id,
+                userId,
+                wo.assetId,
+                req.history.size,
+            )
+            val reply = mentor.answer(wo, req.message, req.history, orgId)
+            log.info("event=mentor_ok orgId={} workOrderId={} replyChars={}", orgId, wo.id, reply.length)
+            call.respond(MentorResponse(reply = reply))
+        }
         post("/ai/technologist") {
             val orgId = call.request.header("X-Org-Id") ?: "default-org"
             val req = call.receive<StartJobRequest>()
