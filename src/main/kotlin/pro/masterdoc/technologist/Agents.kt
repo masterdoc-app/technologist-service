@@ -1,6 +1,7 @@
 package pro.masterdoc.technologist
 
 import io.ktor.client.HttpClient
+import io.ktor.client.request.get
 import io.ktor.client.request.header
 import io.ktor.client.request.post
 import io.ktor.client.request.setBody
@@ -394,7 +395,7 @@ private fun extractJsonObject(content: String): String {
     return content.substring(start, end + 1)
 }
 
-/** Runs tool calls then returns the final assistant content (JSON). */
+/** Runs tool calls then returns the final assistant content. */
 private suspend fun runToolLoopUntilContent(
     llm: LlmClient,
     mcp: McpToolClient,
@@ -402,6 +403,8 @@ private suspend fun runToolLoopUntilContent(
     request: LlmRequest,
     agent: String,
     knownArgs: Map<String, String> = emptyMap(),
+    forceKeys: Set<String> = emptySet(),
+    finalizeInstruction: String = "Stop calling tools. Reply with the required JSON ONLY.",
 ): String {
     var current = request
     var metaOnlyStreak = 0
@@ -423,7 +426,7 @@ private suspend fun runToolLoopUntilContent(
         val results = mutableListOf<String>()
         response.toolCalls.forEach { call ->
             require(call.name in current.tools) { "Tool ${call.name} is not permitted" }
-            val args = enrichToolArguments(call.name, call.arguments, knownArgs)
+            val args = enrichToolArguments(call.name, call.arguments, knownArgs, forceKeys)
             results += mcp.call(orgId, call.name, args)
         }
         current = current.copy(toolResults = current.toolResults + results)
@@ -437,7 +440,7 @@ private suspend fun runToolLoopUntilContent(
             )
             return llm.complete(
                 current.copy(
-                    system = current.system + "\n\nStop calling tools. Reply with the required JSON ONLY.",
+                    system = current.system + "\n\n$finalizeInstruction",
                     tools = emptySet(),
                 ),
             ).content
@@ -446,7 +449,7 @@ private suspend fun runToolLoopUntilContent(
     log.warn("event=agent_loop_finalize agent={} orgId={} reason=max_iterations", agent, orgId)
     return llm.complete(
         current.copy(
-            system = current.system + "\n\nStop calling tools. Reply with the required JSON ONLY.",
+            system = current.system + "\n\n$finalizeInstruction",
             tools = emptySet(),
         ),
     ).content
@@ -507,6 +510,7 @@ internal fun enrichToolArguments(
     tool: String,
     argumentsJson: String,
     known: Map<String, String>,
+    forceKeys: Set<String> = emptySet(),
 ): String {
     val parsed =
         runCatching { Json.parseToJsonElement(argumentsJson) }.getOrNull()?.let {
@@ -524,6 +528,11 @@ internal fun enrichToolArguments(
                 existing is JsonNull ||
                 (existing is JsonPrimitive && existing.contentOrNull.isNullOrBlank())
         if (blank) parsed[key] = JsonPrimitive(value)
+    }
+
+    fun putForced(key: String) {
+        val value = known[key] ?: return
+        parsed[key] = JsonPrimitive(value)
     }
 
     when (tool) {
@@ -548,6 +557,7 @@ internal fun enrichToolArguments(
         }
         "update_draft_asset" -> putIfBlank("assetId")
     }
+    forceKeys.forEach { putForced(it) }
     return JsonObject(parsed).toString()
 }
 
@@ -690,6 +700,128 @@ class EquipmentCardAgent(private val llm: LlmClient, private val mcp: McpToolCli
             ?: throw IllegalStateException("LLM did not update the draft asset")
         val asset = json.parseToJsonElement(result).jsonObject.let { it["result"]?.jsonObject ?: it }
         return EquipmentCardResult(asset["id"]!!.jsonPrimitive.content, asset)
+    }
+}
+
+@Serializable
+data class MentorHistoryTurn(val role: String, val content: String)
+
+@Serializable
+data class MentorRequest(
+    val workOrderId: String,
+    val message: String,
+    val history: List<MentorHistoryTurn> = emptyList(),
+)
+
+@Serializable
+data class MentorResponse(val reply: String)
+
+@Serializable
+data class WorkOrderSnapshot(
+    val id: String,
+    val title: String,
+    val type: String,
+    val status: String,
+    val assetId: String,
+    val siteId: String,
+    val assigneeId: String? = null,
+    val maintenanceMapId: String? = null,
+    val maintenanceMapItemId: String? = null,
+)
+
+interface WorkOrderClient {
+    suspend fun get(orgId: String, workOrderId: String): WorkOrderSnapshot
+}
+
+class HttpWorkOrderClient(private val http: HttpClient, private val dashboardBaseUrl: String) : WorkOrderClient {
+    private val json = Json { ignoreUnknownKeys = true }
+
+    override suspend fun get(orgId: String, workOrderId: String): WorkOrderSnapshot {
+        val response =
+            http.get("${dashboardBaseUrl.trimEnd('/')}/work-orders/$workOrderId") {
+                header("X-Org-Id", orgId)
+            }
+        val body = response.bodyAsText()
+        if (response.status.value == 404) throw NoSuchElementException("Work order not found")
+        if (response.status.value !in 200..299) {
+            error("Dashboard returned ${response.status.value} for work order $workOrderId")
+        }
+        return json.decodeFromString(WorkOrderSnapshot.serializer(), body)
+    }
+}
+
+class MentorAgent(private val llm: LlmClient, private val mcp: McpToolClient) {
+    private val allowedTools =
+        setOf(
+            "list_asset_documents",
+            "get_document_text",
+            "get_asset",
+            "get_document_meta",
+        )
+
+    suspend fun answer(
+        workOrder: WorkOrderSnapshot,
+        message: String,
+        history: List<MentorHistoryTurn>,
+        orgId: String,
+    ): String {
+        require(message.isNotBlank()) { "message required" }
+        require(workOrder.assetId.isNotBlank()) { "work order assetId required" }
+        history.forEach { turn ->
+            require(turn.role == "user" || turn.role == "assistant") {
+                "history roles must be user|assistant"
+            }
+        }
+        val known = mapOf("assetId" to workOrder.assetId, "siteId" to workOrder.siteId)
+        val historyBlock =
+            if (history.isEmpty()) {
+                "(none)"
+            } else {
+                history.joinToString("\n") { "${it.role}: ${it.content}" }
+            }
+        val prompt =
+            """
+            You are the work-order mentor for a field engineer (ТОиР).
+            Answer in plain text only (no JSON). Ground answers in the work order and asset documentation tools.
+            Do not invent procedures if documentation is empty — say you lack documentation for that.
+            Work order snapshot:
+            - id=${workOrder.id}
+            - title=${workOrder.title}
+            - type=${workOrder.type}
+            - status=${workOrder.status}
+            - assetId=${workOrder.assetId} (PINNED — always use this assetId in tools; never another asset)
+            - siteId=${workOrder.siteId}
+            - maintenanceMapId=${workOrder.maintenanceMapId ?: "-"}
+            - maintenanceMapItemId=${workOrder.maintenanceMapItemId ?: "-"}
+            A list_asset_documents result for assetId=${workOrder.assetId} is already provided below.
+            You may call get_document_text, get_asset, get_document_meta, or list_asset_documents again.
+            Do NOT call delete_document or any mutating tools.
+            Conversation so far:
+            $historyBlock
+            Current question from the engineer:
+            $message
+            """.trimIndent()
+        val docs =
+            mcp.call(
+                orgId,
+                "list_asset_documents",
+                enrichToolArguments(
+                    "list_asset_documents",
+                    """{"assetId":${JsonPrimitive(workOrder.assetId)}}""",
+                    known,
+                    forceKeys = setOf("assetId"),
+                ),
+            )
+        return runToolLoopUntilContent(
+            llm,
+            mcp,
+            orgId,
+            LlmRequest(system = prompt, tools = allowedTools, toolResults = listOf(docs)),
+            agent = "mentor",
+            knownArgs = known,
+            forceKeys = setOf("assetId"),
+            finalizeInstruction = "Stop calling tools. Reply with a plain-text answer for the engineer.",
+        )
     }
 }
 
