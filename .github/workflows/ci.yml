@@ -165,7 +165,8 @@ jobs:
           VALUES ('$JOB_ID', '$ORG_ID', 'persistence-smoke-document', 'persistence-smoke-site', 'persistence-smoke-asset', 'failed', 'persistence smoke seed');
           SQL
           )
-          $SSH "$REMOTE" "cd /opt/technologist-service/deploy && docker compose exec -T technologist-postgres psql -U technologist -d technologist -v ON_ERROR_STOP=1 -c '$sql'"
+          sql_b64=$(printf '%s' "$sql" | base64 -w0)
+          $SSH "$REMOTE" "cd /opt/technologist-service/deploy && printf '%s' '$sql_b64' | base64 -d | docker compose exec -T technologist-postgres psql -U technologist -d technologist -v ON_ERROR_STOP=1"
           before=$($SSH "$REMOTE" "curl -fsS -H 'X-Org-Id: $ORG_ID' http://127.0.0.1:8095/ai/technologist/jobs/$JOB_ID")
           echo "Before restart: $before"
           echo "$before" | jq -e --arg id "$JOB_ID" '.id == $id'
