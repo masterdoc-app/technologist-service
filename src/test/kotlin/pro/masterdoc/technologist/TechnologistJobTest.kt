@@ -33,7 +33,7 @@ class TechnologistJobTest {
             HttpClient(engine) {
                 install(ContentNegotiation) { json(Json { ignoreUnknownKeys = true }) }
             }
-        val jobs = JobStore()
+        val jobs = TestDb.jobs()
         val job = jobs.create("org-1", "doc-1", "site-1", "asset-1")
         jobs.update(job.id) { it.copy(status = JobStatus.succeeded, draftMapId = "map-1") }
         application {
@@ -108,7 +108,7 @@ class TechnologistJobTest {
                 HttpClient(engine) {
                     install(ContentNegotiation) { json(Json { ignoreUnknownKeys = true }) }
                 }
-            val jobs = JobStore()
+            val jobs = TestDb.jobs()
             val deps =
                 TechnologistDeps(
                     documentBaseUrl = "http://document",

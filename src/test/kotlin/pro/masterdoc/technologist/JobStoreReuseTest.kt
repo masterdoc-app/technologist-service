@@ -7,7 +7,7 @@ import kotlin.test.assertNotEquals
 class JobStoreReuseTest {
     @Test
     fun reusesQueuedOrRunningJobForSameDocument() {
-        val jobs = JobStore()
+        val jobs = TestDb.jobs()
         val first = jobs.create("org-1", "doc-1", "site-1", "asset-1")
         assertEquals(JobStatus.queued, first.status)
         val again = jobs.create("org-1", "doc-1", "site-1", "asset-1")
@@ -16,7 +16,7 @@ class JobStoreReuseTest {
 
     @Test
     fun createsNewJobAfterSucceededSoStaleDraftMapIsNotReused() {
-        val jobs = JobStore()
+        val jobs = TestDb.jobs()
         val first = jobs.create("org-1", "doc-1", "site-1", "asset-1")
         jobs.update(first.id) {
             it.copy(status = JobStatus.succeeded, draftMapId = "map-gone-after-restart")

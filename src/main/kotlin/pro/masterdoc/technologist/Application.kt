@@ -42,8 +42,11 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.slf4j.LoggerFactory
 import org.slf4j.event.Level
+import java.sql.Connection
+import java.sql.ResultSet
+import java.sql.Types
+import javax.sql.DataSource
 import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
 
 private val log = LoggerFactory.getLogger("pro.masterdoc.technologist")
 
@@ -127,7 +130,7 @@ data class TechnologistDeps(
 
 fun Application.module(
     deps: TechnologistDeps,
-    jobs: JobStore = JobStore(),
+    jobs: JobStore = JobStore(Db.connect()),
     scope: CoroutineScope = CoroutineScope(Dispatchers.Default),
 ) {
     install(ContentNegotiation) { json(Json { ignoreUnknownKeys = true; isLenient = true }) }
@@ -463,46 +466,135 @@ data class TechnologistJob(
     val error: String? = null,
 )
 
-class JobStore {
-    private val byId = ConcurrentHashMap<String, TechnologistJob>()
-    private val byDocument = ConcurrentHashMap<String, String>()
-
-    fun create(orgId: String, documentId: String, siteId: String, assetId: String): TechnologistJob {
-        byDocument["$orgId:$documentId"]?.let { existingId ->
-            val existing = byId[existingId]
-            // Only coalesce in-flight jobs. Reusing succeeded returns a stale draftMapId
-            // after dashboard restarts wipe in-memory maps.
-            if (existing != null &&
-                (existing.status == JobStatus.queued || existing.status == JobStatus.running)
-            ) {
-                return existing
+class JobStore(private val dataSource: DataSource) {
+    @Synchronized
+    fun create(orgId: String, documentId: String, siteId: String, assetId: String): TechnologistJob =
+        dataSource.connection.use { connection ->
+            connection.autoCommit = false
+            try {
+                findInFlight(connection, orgId, documentId)?.let {
+                    connection.commit()
+                    return@use it
+                }
+                val job =
+                    TechnologistJob(
+                        id = UUID.randomUUID().toString(),
+                        orgId = orgId,
+                        documentId = documentId,
+                        siteId = siteId,
+                        assetId = assetId,
+                        status = JobStatus.queued,
+                    )
+                connection.prepareStatement(
+                    """
+                    INSERT INTO technologist_jobs
+                        (id, org_id, document_id, site_id, asset_id, status)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """.trimIndent(),
+                ).use { statement ->
+                    statement.setString(1, job.id)
+                    statement.setString(2, job.orgId)
+                    statement.setString(3, job.documentId)
+                    statement.setString(4, job.siteId)
+                    statement.setString(5, job.assetId)
+                    statement.setString(6, job.status.name)
+                    statement.executeUpdate()
+                }
+                connection.commit()
+                job
+            } catch (error: Throwable) {
+                connection.rollback()
+                throw error
             }
         }
-        val job =
-            TechnologistJob(
-                id = UUID.randomUUID().toString(),
-                orgId = orgId,
-                documentId = documentId,
-                siteId = siteId,
-                assetId = assetId,
-                status = JobStatus.queued,
-            )
-        byId[job.id] = job
-        byDocument["$orgId:$documentId"] = job.id
-        return job
-    }
 
-    fun get(orgId: String, id: String): TechnologistJob {
-        val job = byId[id] ?: throw NoSuchElementException("Job not found")
-        if (job.orgId != orgId) throw NoSuchElementException("Job not found")
-        return job
-    }
+    fun get(orgId: String, id: String): TechnologistJob =
+        getById(id).also { if (it.orgId != orgId) throw NoSuchElementException("Job not found") }
 
     fun getById(id: String): TechnologistJob =
-        byId[id] ?: throw NoSuchElementException("Job not found")
+        dataSource.connection.use { connection ->
+            connection.prepareStatement(
+                "SELECT * FROM technologist_jobs WHERE id = ?",
+            ).use { statement ->
+                statement.setString(1, id)
+                statement.executeQuery().use { resultSet ->
+                    if (!resultSet.next()) throw NoSuchElementException("Job not found")
+                    resultSet.toJob()
+                }
+            }
+        }
 
     fun update(id: String, transform: (TechnologistJob) -> TechnologistJob) {
-        val current = byId[id] ?: return
-        byId[id] = transform(current)
+        dataSource.connection.use { connection ->
+            connection.autoCommit = false
+            try {
+                val current =
+                    connection.prepareStatement(
+                        "SELECT * FROM technologist_jobs WHERE id = ? FOR UPDATE",
+                    ).use { statement ->
+                        statement.setString(1, id)
+                        statement.executeQuery().use { resultSet ->
+                            if (!resultSet.next()) {
+                                connection.commit()
+                                return
+                            }
+                            resultSet.toJob()
+                        }
+                    }
+                val updated = transform(current)
+                connection.prepareStatement(
+                    """
+                    UPDATE technologist_jobs
+                    SET status = ?, draft_asset_id = ?, draft_map_id = ?, error = ?, updated_at = NOW()
+                    WHERE id = ?
+                    """.trimIndent(),
+                ).use { statement ->
+                    statement.setString(1, updated.status.name)
+                    statement.setNullableString(2, updated.draftAssetId)
+                    statement.setNullableString(3, updated.draftMapId)
+                    statement.setNullableString(4, updated.error)
+                    statement.setString(5, id)
+                    statement.executeUpdate()
+                }
+                connection.commit()
+            } catch (error: Throwable) {
+                connection.rollback()
+                throw error
+            }
+        }
     }
+
+    private fun findInFlight(connection: Connection, orgId: String, documentId: String): TechnologistJob? =
+        connection.prepareStatement(
+            """
+            SELECT * FROM technologist_jobs
+            WHERE org_id = ? AND document_id = ? AND status IN ('queued', 'running')
+            ORDER BY updated_at DESC
+            LIMIT 1
+            FOR UPDATE
+            """.trimIndent(),
+        ).use { statement ->
+            statement.setString(1, orgId)
+            statement.setString(2, documentId)
+            statement.executeQuery().use { resultSet ->
+                if (resultSet.next()) resultSet.toJob() else null
+            }
+        }
+}
+
+private fun ResultSet.toJob() =
+    TechnologistJob(
+        id = getString("id"),
+        orgId = getString("org_id"),
+        documentId = getString("document_id"),
+        siteId = getString("site_id"),
+        assetId = getString("asset_id"),
+        status = JobStatus.valueOf(getString("status")),
+        draftAssetId = getString("draft_asset_id"),
+        draftMapId = getString("draft_map_id"),
+        error = getString("error"),
+    )
+
+private fun java.sql.PreparedStatement.setNullableString(index: Int, value: String?) {
+    if (value == null) setNull(index, Types.VARCHAR) else setString(index, value)
 }
