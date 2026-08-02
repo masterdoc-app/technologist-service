@@ -152,7 +152,7 @@ class AgentsTest {
                     llm = llm,
                     mcp = tools,
                 ),
-                JobStore(),
+                TestDb.jobs(),
                 kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Unconfined),
             )
         val jobs = runner.jobs

@@ -62,6 +62,7 @@ class MentorRouteTest {
                     llm = FakeLlm("should not run"),
                     documentMcp = RecordingTools("{}"),
                 ),
+                jobs = TestDb.jobs(),
                 scope = CoroutineScope(Dispatchers.Unconfined),
             )
         }
@@ -101,6 +102,7 @@ class MentorRouteTest {
                     llm = FakeLlm("Grease with NLGI-2 as documented."),
                     documentMcp = mcp,
                 ),
+                jobs = TestDb.jobs(),
                 scope = CoroutineScope(Dispatchers.Unconfined),
             )
         }

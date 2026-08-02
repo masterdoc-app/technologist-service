@@ -55,6 +55,7 @@ class DuplicateDocumentValidatorTest {
                     mcp = mcp,
                     documentMcp = mcp,
                 ),
+                jobs = TestDb.jobs(),
                 scope = CoroutineScope(Dispatchers.Unconfined),
             )
         }

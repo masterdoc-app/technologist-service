@@ -81,6 +81,7 @@ jobs:
         run: |
           printf '%s\n' \
             'TECHNOLOGIST_SERVICE_PORT=8095' \
+            'DATABASE_URL=jdbc:postgresql://technologist-postgres:5432/technologist?user=technologist&password=technologist' \
             'DOCUMENT_BASE_URL=http://host.docker.internal:8093' \
             'DOCUMENT_MCP_BASE_URL=http://host.docker.internal:8097' \
             'MCP_BASE_URL=http://host.docker.internal:8094' \
