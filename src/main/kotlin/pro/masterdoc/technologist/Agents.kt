@@ -396,6 +396,18 @@ private fun extractJsonObject(content: String): String {
 }
 
 /** Runs tool calls then returns the final assistant content. */
+internal fun oneLinePreview(text: String, max: Int = 280): String =
+    text.replace('\n', ' ').replace('\r', ' ').replace(Regex("\\s+"), " ").trim().take(max)
+
+internal fun mcpResultTextChars(body: String): Int =
+    runCatching {
+        val root = Json.parseToJsonElement(body).jsonObject
+        val result = root["result"]?.jsonObject ?: root
+        result["text"]?.jsonPrimitive?.contentOrNull?.length
+            ?: result["documents"]?.jsonArray?.size
+            ?: body.length
+    }.getOrDefault(body.length)
+
 private suspend fun runToolLoopUntilContent(
     llm: LlmClient,
     mcp: McpToolClient,
@@ -405,21 +417,41 @@ private suspend fun runToolLoopUntilContent(
     knownArgs: Map<String, String> = emptyMap(),
     forceKeys: Set<String> = emptySet(),
     finalizeInstruction: String = "Stop calling tools. Reply with the required JSON ONLY.",
+    workOrderId: String? = null,
 ): String {
     var current = request
     var metaOnlyStreak = 0
+    val wo = workOrderId ?: "-"
     repeat(8) { iteration ->
+        log.info(
+            "event=agent_loop_llm agent={} orgId={} workOrderId={} iteration={} priorToolResults={} toolsAllowed={}",
+            agent,
+            orgId,
+            wo,
+            iteration + 1,
+            current.toolResults.size,
+            current.tools.joinToString(","),
+        )
         val response = llm.complete(current)
         if (response.toolCalls.isEmpty()) {
-            log.info("event=agent_loop_done agent={} orgId={} iterations={}", agent, orgId, iteration + 1)
+            log.info(
+                "event=agent_loop_done agent={} orgId={} workOrderId={} iterations={} replyChars={} replyPreview={}",
+                agent,
+                orgId,
+                wo,
+                iteration + 1,
+                response.content.length,
+                oneLinePreview(response.content),
+            )
             return response.content
         }
         log.info(
-            "event=agent_loop_tools agent={} orgId={} iteration={} tools={}",
+            "event=agent_loop_tools agent={} orgId={} workOrderId={} iteration={} tools={}",
             agent,
             orgId,
+            wo,
             iteration + 1,
-            response.toolCalls.joinToString(",") { it.name },
+            response.toolCalls.joinToString(",") { "${it.name}(${oneLinePreview(it.arguments, 120)})" },
         )
         metaOnlyStreak =
             if (response.toolCalls.all { it.name == "get_document_meta" }) metaOnlyStreak + 1 else 0
@@ -427,32 +459,75 @@ private suspend fun runToolLoopUntilContent(
         response.toolCalls.forEach { call ->
             require(call.name in current.tools) { "Tool ${call.name} is not permitted" }
             val args = enrichToolArguments(call.name, call.arguments, knownArgs, forceKeys)
-            results += mcp.call(orgId, call.name, args)
+            log.info(
+                "event=agent_loop_tool_call agent={} orgId={} workOrderId={} iteration={} tool={} args={}",
+                agent,
+                orgId,
+                wo,
+                iteration + 1,
+                call.name,
+                oneLinePreview(args, 200),
+            )
+            val body = mcp.call(orgId, call.name, args)
+            log.info(
+                "event=agent_loop_tool_result agent={} orgId={} workOrderId={} iteration={} tool={} ok={} bodyChars={} preview={}",
+                agent,
+                orgId,
+                wo,
+                iteration + 1,
+                call.name,
+                mcpCallSucceeded(body),
+                body.length,
+                oneLinePreview(body, 220),
+            )
+            results += body
         }
         current = current.copy(toolResults = current.toolResults + results)
         if (metaOnlyStreak >= 2 || iteration >= 5) {
             log.warn(
-                "event=agent_loop_finalize agent={} orgId={} iteration={} metaOnlyStreak={}",
+                "event=agent_loop_finalize agent={} orgId={} workOrderId={} iteration={} metaOnlyStreak={}",
                 agent,
                 orgId,
+                wo,
                 iteration + 1,
                 metaOnlyStreak,
             )
-            return llm.complete(
-                current.copy(
-                    system = current.system + "\n\n$finalizeInstruction",
-                    tools = emptySet(),
-                ),
-            ).content
+            val finalized =
+                llm.complete(
+                    current.copy(
+                        system = current.system + "\n\n$finalizeInstruction",
+                        tools = emptySet(),
+                    ),
+                ).content
+            log.info(
+                "event=agent_loop_done agent={} orgId={} workOrderId={} iterations={} reason=finalize replyChars={} replyPreview={}",
+                agent,
+                orgId,
+                wo,
+                iteration + 1,
+                finalized.length,
+                oneLinePreview(finalized),
+            )
+            return finalized
         }
     }
-    log.warn("event=agent_loop_finalize agent={} orgId={} reason=max_iterations", agent, orgId)
-    return llm.complete(
-        current.copy(
-            system = current.system + "\n\n$finalizeInstruction",
-            tools = emptySet(),
-        ),
-    ).content
+    log.warn("event=agent_loop_finalize agent={} orgId={} workOrderId={} reason=max_iterations", agent, orgId, wo)
+    val finalized =
+        llm.complete(
+            current.copy(
+                system = current.system + "\n\n$finalizeInstruction",
+                tools = emptySet(),
+            ),
+        ).content
+    log.info(
+        "event=agent_loop_done agent={} orgId={} workOrderId={} reason=max_iterations replyChars={} replyPreview={}",
+        agent,
+        orgId,
+        wo,
+        finalized.length,
+        oneLinePreview(finalized),
+    )
+    return finalized
 }
 
 private suspend fun runToolLoop(
@@ -804,6 +879,15 @@ class MentorAgent(private val llm: LlmClient, private val mcp: McpToolClient) {
             Current question from the engineer:
             $message
             """.trimIndent()
+        log.info(
+            "event=mentor_question orgId={} workOrderId={} assetId={} historyTurns={} messageChars={} messagePreview={}",
+            orgId,
+            workOrder.id,
+            workOrder.assetId,
+            history.size,
+            message.length,
+            oneLinePreview(message),
+        )
         val docs =
             mcp.call(
                 orgId,
@@ -815,25 +899,67 @@ class MentorAgent(private val llm: LlmClient, private val mcp: McpToolClient) {
                     forceKeys = setOf("assetId"),
                 ),
             )
+        val documentIds = documentIdsFromListAssetDocuments(docs).take(2)
+        log.info(
+            "event=mentor_prefetch_list orgId={} workOrderId={} assetId={} ok={} bodyChars={} documentIds={} preview={}",
+            orgId,
+            workOrder.id,
+            workOrder.assetId,
+            mcpCallSucceeded(docs),
+            docs.length,
+            documentIds.joinToString(",").ifEmpty { "-" },
+            oneLinePreview(docs, 220),
+        )
         val toolResults = mutableListOf(docs)
-        for (documentId in documentIdsFromListAssetDocuments(docs).take(2)) {
-            toolResults +=
+        for (documentId in documentIds) {
+            val textBody =
                 mcp.call(
                     orgId,
                     "get_document_text",
                     """{"documentId":${JsonPrimitive(documentId)},"offset":0,"limit":16000}""",
                 )
+            toolResults += textBody
+            log.info(
+                "event=mentor_prefetch_text orgId={} workOrderId={} documentId={} ok={} bodyChars={} textChars={} preview={}",
+                orgId,
+                workOrder.id,
+                documentId,
+                mcpCallSucceeded(textBody),
+                textBody.length,
+                mcpResultTextChars(textBody),
+                oneLinePreview(textBody, 260),
+            )
         }
-        return runToolLoopUntilContent(
-            llm,
-            mcp,
+        if (documentIds.isEmpty()) {
+            log.warn(
+                "event=mentor_prefetch_empty orgId={} workOrderId={} assetId={} reason=no_document_ids",
+                orgId,
+                workOrder.id,
+                workOrder.assetId,
+            )
+        }
+        val reply =
+            runToolLoopUntilContent(
+                llm,
+                mcp,
+                orgId,
+                LlmRequest(system = prompt, tools = allowedTools, toolResults = toolResults),
+                agent = "mentor",
+                knownArgs = known,
+                forceKeys = setOf("assetId"),
+                finalizeInstruction = "Stop calling tools. Reply with a plain-text answer for the engineer, teaching from the document text already provided.",
+                workOrderId = workOrder.id,
+            )
+        log.info(
+            "event=mentor_answer orgId={} workOrderId={} prefetchedDocs={} prefetchedToolResults={} replyChars={} replyPreview={}",
             orgId,
-            LlmRequest(system = prompt, tools = allowedTools, toolResults = toolResults),
-            agent = "mentor",
-            knownArgs = known,
-            forceKeys = setOf("assetId"),
-            finalizeInstruction = "Stop calling tools. Reply with a plain-text answer for the engineer, teaching from the document text already provided.",
+            workOrder.id,
+            documentIds.size,
+            toolResults.size,
+            reply.length,
+            oneLinePreview(reply),
         )
+        return reply
     }
 }
 

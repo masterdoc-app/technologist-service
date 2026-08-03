@@ -22,6 +22,20 @@ class MentorAgentTest {
         )
 
     @Test
+    fun oneLinePreviewCollapsesWhitespace() {
+        assertEquals("a b c", oneLinePreview("a\n\nb  \tc", max = 20))
+        assertEquals("hello", oneLinePreview("hello world", max = 5))
+    }
+
+    @Test
+    fun mcpResultTextCharsReadsTextField() {
+        assertEquals(
+            11,
+            mcpResultTextChars("""{"ok":true,"result":{"documentId":"d1","text":"hello world"}}"""),
+        )
+    }
+
+    @Test
     fun mentorAllowlistRejectsDeleteDocument() = runBlocking {
         val tools = RecordingTools("""{"ok":true}""")
         val llm =
