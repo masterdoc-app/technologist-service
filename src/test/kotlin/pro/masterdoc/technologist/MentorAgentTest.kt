@@ -40,18 +40,47 @@ class MentorAgentTest {
     }
 
     @Test
+    fun mentorPrefetchesDocumentTextAndTeachesFromIt() = runBlocking {
+        val tools =
+            RecordingTools(
+                byTool =
+                    mapOf(
+                        "list_asset_documents" to
+                            """{"ok":true,"result":{"assetId":"asset-pinned","documents":[{"documentId":"doc-1","title":"Pump manual"}]}}""",
+                        "get_document_text" to
+                            """{"ok":true,"result":{"documentId":"doc-1","text":"Step 1: Lock out energy. Step 2: Replace oil filter. Torque housing bolts to 40Nm."}}""",
+                    ),
+            )
+        val llm = SequencingLlm(listOf(LlmResponse("1) Lock out. 2) Replace oil filter. Torque to 40Nm.")))
+        val agent = MentorAgent(llm, tools)
+
+        val reply = agent.answer(wo, "расскажи подробней как делать", emptyList(), "org-1")
+
+        assertTrue(reply.contains("40Nm"))
+        assertEquals(listOf("list_asset_documents", "get_document_text"), tools.calls)
+        assertTrue(tools.arguments[1].contains("\"documentId\":\"doc-1\""))
+        val first = llm.requests.first()
+        assertTrue(first.toolResults.any { it.contains("Lock out energy") })
+        assertTrue(first.system.contains("Do NOT merely point", ignoreCase = true))
+        assertTrue(first.system.contains("get_document_text", ignoreCase = true))
+    }
+
+    @Test
     fun mentorReplyUsesPrefetchedDocsAndPinsAssetId() = runBlocking {
         val tools =
             RecordingTools(
-                """{"ok":true,"result":{"items":[{"id":"doc-1","title":"Pump manual"}],"text":"Torque bolts to 40Nm"}}""",
+                byTool =
+                    mapOf(
+                        "list_asset_documents" to
+                            """{"ok":true,"result":{"assetId":"asset-pinned","documents":[{"documentId":"doc-1","title":"Pump manual"}]}}""",
+                        "get_document_text" to
+                            """{"ok":true,"result":{"documentId":"doc-1","text":"Torque bolts to 40Nm"}}""",
+                        "get_asset" to """{"ok":true,"result":{"id":"asset-pinned","name":"Pump"}}""",
+                    ),
             )
         val llm =
             SequencingLlm(
                 listOf(
-                    LlmResponse(
-                        "",
-                        listOf(LlmToolCall("get_document_text", """{"documentId":"doc-1"}""")),
-                    ),
                     LlmResponse(
                         "",
                         listOf(LlmToolCall("get_asset", """{"assetId":"asset-other"}""")),
@@ -71,8 +100,8 @@ class MentorAgentTest {
 
         assertTrue(reply.contains("40Nm"))
         assertEquals("list_asset_documents", tools.calls.first())
+        assertEquals("get_document_text", tools.calls[1])
         assertTrue(tools.arguments.first().contains("\"assetId\":\"asset-pinned\""))
-        assertTrue(tools.arguments.any { it.contains("\"assetId\":\"asset-pinned\"") && it.contains("get_asset").not() })
         val getAssetArgs = tools.arguments[tools.calls.indexOf("get_asset")]
         assertTrue(getAssetArgs.contains("\"assetId\":\"asset-pinned\""))
         assertFalse(getAssetArgs.contains("asset-other"))

@@ -87,7 +87,16 @@ class MentorRouteTest {
                     respond(woJson, HttpStatusCode.OK, headersOf(HttpHeaders.ContentType, "application/json"))
                 },
             )
-        val mcp = RecordingTools("""{"ok":true,"result":{"items":[{"id":"doc-1"}],"text":"Use grease grade NLGI-2"}}""")
+        val mcp =
+            RecordingTools(
+                byTool =
+                    mapOf(
+                        "list_asset_documents" to
+                            """{"ok":true,"result":{"assetId":"asset-1","documents":[{"documentId":"doc-1"}]}}""",
+                        "get_document_text" to
+                            """{"ok":true,"result":{"documentId":"doc-1","text":"Use grease grade NLGI-2"}}""",
+                    ),
+            )
         application {
             module(
                 TechnologistDeps(
@@ -125,6 +134,6 @@ class MentorRouteTest {
 
         assertEquals(HttpStatusCode.OK, response.status)
         assertTrue(response.bodyAsText().contains("NLGI-2"))
-        assertEquals("list_asset_documents", mcp.calls.first())
+        assertEquals(listOf("list_asset_documents", "get_document_text"), mcp.calls)
     }
 }

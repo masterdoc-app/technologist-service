@@ -59,12 +59,15 @@ internal class SequencingLlm(private val responses: List<LlmResponse>) : LlmClie
     }
 }
 
-internal class RecordingTools(private val result: String) : McpToolClient {
+internal class RecordingTools(
+    private val result: String = "{}",
+    private val byTool: Map<String, String> = emptyMap(),
+) : McpToolClient {
     val calls = mutableListOf<String>()
     val arguments = mutableListOf<String>()
     override suspend fun call(orgId: String, tool: String, argumentsJson: String): String {
         calls += tool
         arguments += argumentsJson
-        return result
+        return byTool[tool] ?: result
     }
 }
