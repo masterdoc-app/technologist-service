@@ -782,8 +782,14 @@ class MentorAgent(private val llm: LlmClient, private val mcp: McpToolClient) {
         val prompt =
             """
             You are the work-order mentor for a field engineer (ТОиР).
-            Answer in plain text only (no JSON). Ground answers in the work order and asset documentation tools.
-            Do not invent procedures if documentation is empty — say you lack documentation for that.
+            Answer in plain text only (no JSON), preferably in the engineer's language (Russian if they wrote in Russian).
+            Ground answers in the work order and asset documentation tool results already provided below.
+            list_asset_documents and get_document_text chunks for assetId=${workOrder.assetId} are already provided — use that text.
+            When the engineer asks what to do or how to do the work, extract concrete steps, values, and precautions from the document text and teach them clearly.
+            Do NOT merely point the engineer to the passport/manual or say "see the documentation" — explain the procedure from the document contents.
+            If documentation text is missing or empty, say you lack documentation for that; do not invent procedures.
+            You may call get_document_text again for more chunks (offset/limit), get_asset, get_document_meta, or list_asset_documents again.
+            Do NOT call delete_document or any mutating tools.
             Work order snapshot:
             - id=${workOrder.id}
             - title=${workOrder.title}
@@ -793,9 +799,6 @@ class MentorAgent(private val llm: LlmClient, private val mcp: McpToolClient) {
             - siteId=${workOrder.siteId}
             - maintenanceMapId=${workOrder.maintenanceMapId ?: "-"}
             - maintenanceMapItemId=${workOrder.maintenanceMapItemId ?: "-"}
-            A list_asset_documents result for assetId=${workOrder.assetId} is already provided below.
-            You may call get_document_text, get_asset, get_document_meta, or list_asset_documents again.
-            Do NOT call delete_document or any mutating tools.
             Conversation so far:
             $historyBlock
             Current question from the engineer:
@@ -812,17 +815,52 @@ class MentorAgent(private val llm: LlmClient, private val mcp: McpToolClient) {
                     forceKeys = setOf("assetId"),
                 ),
             )
+        val toolResults = mutableListOf(docs)
+        for (documentId in documentIdsFromListAssetDocuments(docs).take(2)) {
+            toolResults +=
+                mcp.call(
+                    orgId,
+                    "get_document_text",
+                    """{"documentId":${JsonPrimitive(documentId)},"offset":0,"limit":16000}""",
+                )
+        }
         return runToolLoopUntilContent(
             llm,
             mcp,
             orgId,
-            LlmRequest(system = prompt, tools = allowedTools, toolResults = listOf(docs)),
+            LlmRequest(system = prompt, tools = allowedTools, toolResults = toolResults),
             agent = "mentor",
             knownArgs = known,
             forceKeys = setOf("assetId"),
-            finalizeInstruction = "Stop calling tools. Reply with a plain-text answer for the engineer.",
+            finalizeInstruction = "Stop calling tools. Reply with a plain-text answer for the engineer, teaching from the document text already provided.",
         )
     }
+}
+
+internal fun documentIdsFromListAssetDocuments(body: String): List<String> {
+    val root = runCatching { Json.parseToJsonElement(body).jsonObject }.getOrNull() ?: return emptyList()
+    val result = root["result"]?.jsonObject ?: root
+    val ids = linkedSetOf<String>()
+    fun collectFromArray(key: String) {
+        val arr = result[key]?.jsonArray ?: return
+        for (el in arr) {
+            when (el) {
+                is JsonPrimitive -> el.contentOrNull?.takeIf { it.isNotBlank() }?.let { ids += it }
+                is JsonObject -> {
+                    if (el.containsKey("error")) continue
+                    val id =
+                        el["documentId"]?.jsonPrimitive?.contentOrNull
+                            ?: el["id"]?.jsonPrimitive?.contentOrNull
+                    if (!id.isNullOrBlank()) ids += id
+                }
+                else -> Unit
+            }
+        }
+    }
+    collectFromArray("documents")
+    collectFromArray("items")
+    collectFromArray("documentIds")
+    return ids.toList()
 }
 
 class TechnologistAgent(private val llm: LlmClient, private val mcp: McpToolClient) {
