@@ -181,15 +181,26 @@ fun Application.module(
                 return@post
             }
             log.info(
-                "event=mentor_started orgId={} workOrderId={} userId={} assetId={} historyTurns={}",
+                "event=mentor_started orgId={} workOrderId={} userId={} assetId={} title={} type={} status={} historyTurns={} messageChars={} messagePreview={}",
                 orgId,
                 wo.id,
                 userId,
                 wo.assetId,
+                wo.title,
+                wo.type,
+                wo.status,
                 req.history.size,
+                req.message.length,
+                oneLinePreview(req.message),
             )
             val reply = mentor.answer(wo, req.message, req.history, orgId)
-            log.info("event=mentor_ok orgId={} workOrderId={} replyChars={}", orgId, wo.id, reply.length)
+            log.info(
+                "event=mentor_ok orgId={} workOrderId={} replyChars={} replyPreview={}",
+                orgId,
+                wo.id,
+                reply.length,
+                oneLinePreview(reply),
+            )
             call.respond(MentorResponse(reply = reply))
         }
         post("/ai/technologist") {
